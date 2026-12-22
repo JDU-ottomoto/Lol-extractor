@@ -1,0 +1,5 @@
+numpy>=2.0
+opencv-python>=4.10
+pandas>=2.2
+pyarrow>=18.0
+requests>=2.31

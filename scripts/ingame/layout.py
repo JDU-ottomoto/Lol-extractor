@@ -1,0 +1,321 @@
+"""Exact Worlds 2026 (1920x1080) in-game HUD coordinates, mode classifier, and SR map geometry."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import cv2
+import numpy as np
+
+BASE_W = 1920
+BASE_H = 1080
+
+HUD_MODE_STANDARD = "standard"
+HUD_MODE_TEAMFIGHT = "teamfight"
+HUD_MODE_REPLAY = "replay"
+HUD_MODE_UNKNOWN = "unknown"
+
+# ---------------------------------------------------------------------------
+# Zone 1: Top-Left Objectives & Top-Center Scoreboard
+# ---------------------------------------------------------------------------
+TOP_LEFT_STRIP = (6, 8, 236, 62)  # x0, y0, x1, y1
+TOP_CENTER_BAR = (515, 8, 1405, 106)
+
+TOP_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "blue_towers": (738, 16, 774, 56),
+    "blue_gold": (804, 16, 876, 55),
+    "blue_gold_diff": (804, 54, 876, 74),
+    "blue_kills": (900, 14, 944, 58),
+    "red_kills": (976, 14, 1020, 58),
+    "red_gold": (1042, 16, 1114, 55),
+    "red_gold_diff": (1042, 54, 1114, 74),
+    "red_towers": (1144, 16, 1180, 56),
+    "game_clock": (922, 74, 998, 104),
+    "blue_grubs": (740, 74, 770, 102),
+    "red_grubs": (1148, 74, 1178, 102),
+}
+
+# Dragon slots along bottom row of top scoreboard (up to 4 per team, y=75..101).
+# Blue dragons fill right-to-left from clock; Red dragons fill left-to-right from clock.
+BLUE_DRAGON_SLOTS: list[tuple[int, int, int, int]] = [
+    (878, 75, 904, 101),
+    (850, 75, 876, 101),
+    (822, 75, 848, 101),
+    (794, 75, 820, 101),
+]
+RED_DRAGON_SLOTS: list[tuple[int, int, int, int]] = [
+    (1015, 75, 1041, 101),
+    (1043, 75, 1069, 101),
+    (1071, 75, 1097, 101),
+    (1099, 75, 1125, 101),
+]
+
+# ---------------------------------------------------------------------------
+# Zone 2: Bottom-Left Selected Champion Panel
+# ---------------------------------------------------------------------------
+BOT_LEFT_PANEL = (0, 815, 286, 976)
+BOT_LEFT_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "portrait": (11, 862, 61, 912),
+    "level": (51, 900, 68, 916),
+    "hp_bar": (73, 866, 154, 880),
+    "resource_bar": (73, 885, 154, 899),
+    "xp_bar": (70, 903, 157, 910),
+    "ad": (182, 862, 217, 879),
+    "ap": (231, 862, 266, 879),
+    "armor": (182, 881, 217, 898),
+    "mr": (231, 881, 266, 898),
+    "attack_speed": (182, 899, 217, 916),
+    "move_speed": (231, 899, 266, 916),
+}
+
+# Passive + Q, W, E, R + Summ1, Summ2 boxes (y=926..956) and rank digit boxes (y=951..966)
+BOT_LEFT_SPELLS: dict[str, tuple[int, int, int, int]] = {
+    "passive": (12, 926, 43, 957),
+    "q": (49, 926, 80, 957),
+    "w": (85, 926, 116, 957),
+    "e": (121, 926, 152, 957),
+    "r": (157, 926, 188, 957),
+    "summ1": (202, 926, 233, 957),
+    "summ2": (238, 926, 269, 957),
+}
+BOT_LEFT_SPELL_RANKS: dict[str, tuple[int, int, int, int]] = {
+    "q": (56, 951, 74, 967),
+    "w": (92, 951, 110, 967),
+    "e": (128, 951, 146, 967),
+    "r": (164, 951, 182, 967),
+}
+
+# ---------------------------------------------------------------------------
+# Zone 3: Bottom-Center 10 Players (Standard Scoreboard & Teamfight Strip)
+# ---------------------------------------------------------------------------
+BOT_CENTER_CROP = (455, 785, 1465, 1080)  # 1010 x 295 (used in 60fps ffmpeg pipe!)
+
+STD_ROW_Y0 = 820
+STD_ROW_PITCH = 52
+
+
+@dataclass(frozen=True)
+class StdPlayerBoxes:
+    side: str
+    slot: int
+    vision: tuple[int, int, int, int]
+    quest_slot: tuple[int, int, int, int]
+    summ1: tuple[int, int, int, int]
+    summ2: tuple[int, int, int, int]
+    portrait: tuple[int, int, int, int]
+    level: tuple[int, int, int, int]
+    ult_circle: tuple[int, int, int, int]
+    xp_bar: tuple[int, int, int, int]
+    hp_bar: tuple[int, int, int, int]
+    mana_bar: tuple[int, int, int, int]
+    cs: tuple[int, int, int, int]
+    kda: tuple[int, int, int, int]
+
+
+def get_std_player_boxes(side: str, slot: int) -> StdPlayerBoxes:
+    y = STD_ROW_Y0 + slot * STD_ROW_PITCH
+    if side == "blue":
+        return StdPlayerBoxes(
+            side="blue",
+            slot=slot,
+            vision=(460, y + 1, 498, y + 22),
+            quest_slot=(648, y + 22, 676, y + 48),
+            summ1=(679, y + 2, 704, y + 25),
+            summ2=(679, y + 26, 704, y + 49),
+            portrait=(709, y + 3, 754, y + 48),
+            level=(738, y + 30, 761, y + 49),
+            ult_circle=(761, y + 4, 790, y + 33),
+            xp_bar=(765, y + 32, 834, y + 36),
+            hp_bar=(765, y + 37, 834, y + 43),
+            mana_bar=(765, y + 44, 834, y + 49),
+            cs=(870, y + 5, 920, y + 25),
+            kda=(862, y + 28, 922, y + 49),
+        )
+    return StdPlayerBoxes(
+        side="red",
+        slot=slot,
+        vision=(1418, y + 1, 1456, y + 22),
+        quest_slot=(1242, y + 22, 1270, y + 48),
+        summ1=(1214, y + 2, 1239, y + 25),
+        summ2=(1214, y + 26, 1239, y + 49),
+        portrait=(1164, y + 3, 1209, y + 48),
+        level=(1157, y + 30, 1180, y + 49),
+        ult_circle=(1128, y + 4, 1157, y + 33),
+        xp_bar=(1084, y + 32, 1153, y + 36),
+        hp_bar=(1084, y + 37, 1153, y + 43),
+        mana_bar=(1084, y + 44, 1153, y + 49),
+        cs=(996, y + 5, 1046, y + 25),
+        kda=(996, y + 28, 1056, y + 49),
+    )
+
+
+def get_std_lane_gold_diff_box(slot: int) -> tuple[int, int, int, int]:
+    y = STD_ROW_Y0 + slot * STD_ROW_PITCH
+    return (924, y + 10, 994, y + 42)
+
+
+# Teamfight horizontal 10-card strip
+TF_BLUE_X_CENTERS = [526, 620, 714, 808, 902]
+TF_RED_X_CENTERS = [1014, 1108, 1202, 1296, 1390]
+
+
+@dataclass(frozen=True)
+class TfPlayerBoxes:
+    side: str
+    slot: int
+    ult_circle: tuple[int, int, int, int]
+    summ1: tuple[int, int, int, int]
+    summ2: tuple[int, int, int, int]
+    portrait: tuple[int, int, int, int]
+    level: tuple[int, int, int, int]
+    xp_bar: tuple[int, int, int, int]
+    hp_bar: tuple[int, int, int, int]
+    mana_bar: tuple[int, int, int, int]
+
+
+def get_tf_player_boxes(side: str, slot: int) -> TfPlayerBoxes:
+    cx = TF_BLUE_X_CENTERS[slot] if side == "blue" else TF_RED_X_CENTERS[slot]
+    return TfPlayerBoxes(
+        side=side,
+        slot=slot,
+        ult_circle=(cx - 21, 914, cx + 21, 956),
+        summ1=(cx - 28, 956, cx - 1, 982),
+        summ2=(cx + 1, 956, cx + 28, 982),
+        portrait=(cx - 28, 986, cx + 28, 1034),
+        level=(cx - 28, 1036, cx - 4, 1056),
+        xp_bar=(cx - 3, 1037, cx + 28, 1040),
+        hp_bar=(cx - 3, 1042, cx + 28, 1048),
+        mana_bar=(cx - 3, 1050, cx + 28, 1056),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Zone 4: Bottom-Right Minimap Geometry (normalized [0, 1] x [0, 1])
+# ---------------------------------------------------------------------------
+MINIMAP_STD_RECT = (1644, 804, 1914, 1074)  # inner playable map area (270 x 270)
+MINIMAP_ENLARGED_RECT = (1395, 558, 1906, 1069)  # enlarged caster minimap (511 x 511)
+
+# 22 Summoner's Rift turrets (normalized x, y within playable minimap rect; y=0 top, y=1 bottom)
+# Verified directly against Worlds 2026 minimap grid (z4_minimap_std.png: 1644..1914, 804..1074).
+TOWER_COORDS: dict[str, tuple[str, str, int, float, float]] = {
+    # id: (side, lane, tier, nx, ny)  tier: 1=outer, 2=inner, 3=inhib, 4=nexus
+    "blue_top_t1": ("blue", "top", 1, 0.052, 0.285),
+    "blue_top_t2": ("blue", "top", 2, 0.085, 0.548),
+    "blue_top_t3": ("blue", "top", 3, 0.063, 0.715),
+    "blue_mid_t1": ("blue", "mid", 1, 0.389, 0.567),
+    "blue_mid_t2": ("blue", "mid", 2, 0.333, 0.674),
+    "blue_mid_t3": ("blue", "mid", 3, 0.237, 0.752),
+    "blue_bot_t1": ("blue", "bot", 1, 0.719, 0.937),
+    "blue_bot_t2": ("blue", "bot", 2, 0.467, 0.915),
+    "blue_bot_t3": ("blue", "bot", 3, 0.281, 0.926),
+    "blue_nexus_top": ("blue", "nexus", 4, 0.104, 0.859),
+    "blue_nexus_bot": ("blue", "nexus", 4, 0.133, 0.885),
+    "red_top_t1": ("red", "top", 1, 0.281, 0.044),
+    "red_top_t2": ("red", "top", 2, 0.537, 0.067),
+    "red_top_t3": ("red", "top", 3, 0.719, 0.056),
+    "red_mid_t1": ("red", "mid", 1, 0.607, 0.415),
+    "red_mid_t2": ("red", "mid", 2, 0.663, 0.304),
+    "red_mid_t3": ("red", "mid", 3, 0.759, 0.226),
+    "red_bot_t1": ("red", "bot", 1, 0.952, 0.704),
+    "red_bot_t2": ("red", "bot", 2, 0.915, 0.437),
+    "red_bot_t3": ("red", "bot", 3, 0.937, 0.267),
+    "red_nexus_top": ("red", "nexus", 4, 0.867, 0.104),
+    "red_nexus_bot": ("red", "nexus", 4, 0.896, 0.133),
+}
+
+# 12 Jungle camps + 2 scuttles + 2 epic pits (normalized x, y within playable minimap rect)
+JUNGLE_CAMP_COORDS: dict[str, tuple[float, float]] = {
+    "blue_gromp": (0.141, 0.433),
+    "blue_blue": (0.256, 0.467),
+    "blue_wolves": (0.256, 0.563),
+    "blue_raptors": (0.470, 0.641),
+    "blue_red": (0.526, 0.730),
+    "blue_krugs": (0.567, 0.819),
+    "red_krugs": (0.433, 0.181),
+    "red_red": (0.474, 0.270),
+    "red_raptors": (0.530, 0.359),
+    "red_wolves": (0.744, 0.437),
+    "red_blue": (0.744, 0.533),
+    "red_gromp": (0.859, 0.567),
+    "top_scuttle": (0.296, 0.359),
+    "bot_scuttle": (0.704, 0.641),
+    "baron_pit": (0.333, 0.296),
+    "dragon_pit": (0.667, 0.704),
+}
+
+# Normalized lane corridors (polyline waypoints from blue nexus -> red nexus) for minion segmentation
+LANE_POLYLINES: dict[str, list[tuple[float, float]]] = {
+    "top": [(0.06, 0.78), (0.06, 0.14), (0.14, 0.06), (0.78, 0.06)],
+    "mid": [(0.19, 0.81), (0.50, 0.50), (0.81, 0.19)],
+    "bot": [(0.22, 0.94), (0.86, 0.94), (0.94, 0.86), (0.94, 0.22)],
+}
+
+
+# ---------------------------------------------------------------------------
+# HUD Mode Classifier & Dynamic Minimap Rect Detector
+# ---------------------------------------------------------------------------
+
+def classify_hud_mode(frame: np.ndarray) -> str:
+    """Classify full 1920x1080 frame into standard / teamfight / replay / unknown (<0.1ms)."""
+    # 1. Check top-center scoreboard dark bar presence (absent in replays / cutscenes!).
+    tc = frame[12:66, 540:1380]
+    tc_gray = cv2.cvtColor(tc, cv2.COLOR_BGR2GRAY)
+    if float((tc_gray < 42).mean()) < 0.50:
+        # Confirm REPLAY badge or cutscene
+        tl = frame[10:64, 0:260]
+        if float((cv2.cvtColor(tl, cv2.COLOR_BGR2GRAY) > 190).mean()) > 0.06:
+            return HUD_MODE_REPLAY
+        return HUD_MODE_UNKNOWN
+
+    return classify_bottom_mode(frame[785:1080, 455:1465])
+
+
+def classify_bottom_mode(bot_crop: np.ndarray) -> str:
+    """Classify cropped bottom-center HUD (1010x295 starting at x=455, y=785) into standard vs teamfight."""
+    # Standard scoreboard has a solid dark panel covering the upper half of bot_crop (y_abs=820..920 -> rel 35..135)
+    # including BOTH the center gold-diff column (rel x=472..536) AND the blue/red item columns (rel x=40..215).
+    # In Teamfight mode, y_abs=820..910 is open Summoner's Rift gameplay terrain!
+    upper_center = bot_crop[40:120, 474:534]
+    dark_center = float((cv2.cvtColor(upper_center, cv2.COLOR_BGR2GRAY) < 48).mean())
+    # Also check dark background strip along upper-left item rows (rel y=36..110, x=45..210)
+    upper_items = bot_crop[36:110, 45:210]
+    dark_items = float((cv2.cvtColor(upper_items, cv2.COLOR_BGR2GRAY) < 55).mean())
+
+    if dark_center > 0.45 and dark_items > 0.45:
+        return HUD_MODE_STANDARD
+    if dark_center > 0.58:
+        return HUD_MODE_STANDARD
+
+    # Teamfight strip has 10 horizontal card frames along rel y=248..275 (abs 1033..1060)
+    # and open terrain above rel y=120!
+    tf_strip = bot_crop[248:275, 40:970]
+    if float((cv2.cvtColor(tf_strip, cv2.COLOR_BGR2GRAY) < 42).mean()) > 0.45:
+        return HUD_MODE_TEAMFIGHT
+
+    return HUD_MODE_UNKNOWN
+
+
+def detect_minimap_rect(frame: np.ndarray) -> tuple[str, tuple[int, int, int, int]]:
+    """Detect whether bottom-right minimap is standard (270x270) or caster-enlarged (511x511)."""
+    # In enlarged mode, the top border of the enlarged minimap sits right around y=550..565, x=1390..1915,
+    # and the right facecam (x=1465..1625, y=820..1050) is replaced by minimap terrain!
+    # Check if the sharp bright red top-right border exists around y=554..562, x=1750..1910!
+    enl_top = frame[552:564, 1740:1912]
+    hsv_top = cv2.cvtColor(enl_top, cv2.COLOR_BGR2HSV)
+    red_top = (((hsv_top[:, :, 0] <= 10) | (hsv_top[:, :, 0] >= 170)) & (hsv_top[:, :, 1] > 140) & (hsv_top[:, :, 2] > 110)).mean()
+    if float(red_top) > 0.18:
+        return "enlarged", MINIMAP_ENLARGED_RECT
+
+    # Check standard minimap top red border around y=794..804, x=1790..1916
+    std_top = frame[794:805, 1790:1916]
+    hsv_std = cv2.cvtColor(std_top, cv2.COLOR_BGR2HSV)
+    red_std = (((hsv_std[:, :, 0] <= 10) | (hsv_std[:, :, 0] >= 170)) & (hsv_std[:, :, 1] > 140) & (hsv_std[:, :, 2] > 110)).mean()
+    if float(red_std) > 0.15:
+        return "standard", MINIMAP_STD_RECT
+
+    # Fallback: check if replay minimap is present (replay minimap has black frame at standard rect)
+    mm_check = frame[804:1074, 1644:1914]
+    if float(mm_check.std()) > 25.0:
+        return "standard", MINIMAP_STD_RECT
+    return "hidden", MINIMAP_STD_RECT
