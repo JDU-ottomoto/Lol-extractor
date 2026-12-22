@@ -62,6 +62,22 @@ KILLFEED_SWORDS_X = (1844, 1868)   # white crossed swords, dy = +8..+34
 KILLFEED_KILLER_X = (1802, 1837)   # 35x35 killer icon, dy = +3..+38
 KILLFEED_ASSIST_XS = (1767, 1733, 1699, 1665)  # four 25x25 assist slots R-to-L, dy = +11..+36
 
+# Top-HUD Baron Powerplay bubble (Worlds 2026 1920x1080, verified Games 1-4)
+BARON_ICON_TEMPLATE_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "blue": (425, 22, 451, 48),   # 26x26 resting Baron head icon
+    "red": (1469, 22, 1495, 48),  # 26x26 resting Baron head icon
+}
+BARON_SEARCH_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "blue": (412, 16, 514, 54),   # 102x38 horizontal slide-in corridor
+    "red": (1406, 16, 1508, 54),  # 102x38 horizontal slide-in corridor
+}
+BARON_PROG_BAR_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "blue": (340, 56, 513, 67),   # lavender progress bar for earliest peek backtrack
+    "red": (1407, 56, 1580, 67),
+}
+TOP_BARON_LEFT_STRIP = (340, 12, 514, 72)    # 174x60
+TOP_BARON_RIGHT_STRIP = (1406, 12, 1580, 72)  # 174x60
+
 # Dragon slots along bottom row of top scoreboard (up to 4 per team, y=75..101).
 # Blue dragons fill right-to-left from clock; Red dragons fill left-to-right from clock.
 BLUE_DRAGON_SLOTS: list[tuple[int, int, int, int]] = [

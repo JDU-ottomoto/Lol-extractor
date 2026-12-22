@@ -27,8 +27,10 @@ import numpy as np
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR / "scripts"))
 
-from analyze_draft import run_windows_ocr_batch  # noqa: E402
+from analyze_draft import map_segments_to_trimmed_timeline, run_windows_ocr_batch  # noqa: E402
 from ingame.layout import (  # noqa: E402
+    BARON_ICON_TEMPLATE_ROIS,
+    BARON_PROG_BAR_ROIS,
     BASE_H,
     BASE_W,
     BLUE_DRAGON_SLOTS,
@@ -123,6 +125,91 @@ def build_top_tower_anchors(frames: list[np.ndarray], out_dir: Path) -> dict[str
     np.savez_compressed(str(out_dir / "top_tower_anchors.npz"), **anchors)
     print(f"  Saved top tower anchors -> {out_dir / 'top_tower_anchors.npz'}", flush=True)
     return anchors
+
+
+def build_top_baron_anchors(video: Path, seg_data: dict[str, Any], out_dir: Path) -> dict[str, np.ndarray]:
+    """Build clean median 26x26 Baron head template from both Blue and Red Baron frames across all games."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    game_ranges = map_segments_to_trimmed_timeline(seg_data)
+    tasks: list[tuple[int, float]] = []
+    for g_info in game_ranges:
+        gnum = int(g_info["game"])
+        s0 = float(g_info["in_game_start_sec"])
+        s1 = float(g_info["game_end_sec"])
+        t = s0 + 1140.0
+        while t < s1 - 2.0:
+            tasks.append((gnum, t))
+            t += 45.0
+
+    def _probe_one(item: tuple[int, float]) -> tuple[int, float, str, np.ndarray] | None:
+        gnum, t_sec = item
+        fr = extract_frame_bgr(video, t_sec)
+        if fr is None:
+            return None
+        tc_gray = cv2.cvtColor(fr[12:66, 540:1380], cv2.COLOR_BGR2GRAY)
+        if float((tc_gray < 42).mean()) < 0.50:
+            return None
+        for side in ("blue", "red"):
+            ix0, iy0, ix1, iy1 = BARON_ICON_TEMPLATE_ROIS[side]
+            bx0, by0, bx1, by1 = BARON_PROG_BAR_ROIS[side]
+            patch = fr[iy0:iy1, ix0:ix1]
+            phsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+            purp = float(((phsv[:, :, 0] >= 122) & (phsv[:, :, 0] <= 154) & (phsv[:, :, 1] > 55) & (phsv[:, :, 2] > 45)).mean())
+            if purp < 0.85:
+                continue
+            bhsv = cv2.cvtColor(fr[by0:by1, bx0:bx1], cv2.COLOR_BGR2HSV)
+            bar_p = float(((bhsv[:, :, 0] >= 122) & (bhsv[:, :, 0] <= 154) & (bhsv[:, :, 1] > 65) & (bhsv[:, :, 2] > 120)).mean())
+            if bar_p < 0.15:
+                continue
+            return (gnum, t_sec, side, patch.copy())
+        return None
+
+    print(f"Probing {len(tasks)} frames across {len(game_ranges)} game(s) for Baron Powerplay icon...", flush=True)
+    hits: list[tuple[int, float, str, np.ndarray]] = []
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for res in ex.map(_probe_one, tasks):
+            if res is not None:
+                hits.append(res)
+
+    if not hits:
+        print("  WARNING: No Baron Powerplay frames found during calibration!", flush=True)
+        return {}
+
+    grays = [cv2.cvtColor(h[3], cv2.COLOR_BGR2GRAY) for h in hits]
+    init_med = np.median(np.stack(grays, axis=0), axis=0).astype(np.uint8)
+    clean_hits: list[tuple[int, float, str, np.ndarray, float]] = []
+    for (gnum, t_sec, side, bgr), g_patch in zip(hits, grays):
+        sc = _ncc_gray(g_patch, init_med)
+        if sc >= 0.90:
+            clean_hits.append((gnum, t_sec, side, bgr, sc))
+
+    if len(clean_hits) < 3:
+        chosen_bgr = [h[3] for h in hits]
+        chosen_gray = grays
+        ncc_vals = [_ncc_gray(g_patch, init_med) for g_patch in grays]
+        n_blue = sum(1 for h in hits if h[2] == "blue")
+        n_red = sum(1 for h in hits if h[2] == "red")
+    else:
+        chosen_bgr = [h[3] for h in clean_hits]
+        chosen_gray = [cv2.cvtColor(b, cv2.COLOR_BGR2GRAY) for b in chosen_bgr]
+        ncc_vals = [h[4] for h in clean_hits]
+        n_blue = sum(1 for h in clean_hits if h[2] == "blue")
+        n_red = sum(1 for h in clean_hits if h[2] == "red")
+
+    refined_gray = np.median(np.stack(chosen_gray, axis=0), axis=0).astype(np.uint8)
+    refined_bgr = np.median(np.stack(chosen_bgr, axis=0), axis=0).astype(np.uint8)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "top_baron_anchors.npz"
+    np.savez_compressed(str(out_path), baron_icon_gray=refined_gray, baron_icon_bgr=refined_bgr)
+    min_ncc = min(_ncc_gray(g_patch, refined_gray) for g_patch in chosen_gray)
+    med_ncc = float(np.median([_ncc_gray(g_patch, refined_gray) for g_patch in chosen_gray]))
+    print(
+        f"  [anchor:baron_icon] kept {len(chosen_bgr)}/{len(hits)} clean frames "
+        f"(blue={n_blue}, red={n_red}) | refined NCC min={min_ncc:.4f} median={med_ncc:.4f} -> {out_path}",
+        flush=True,
+    )
+    return {"baron_icon_gray": refined_gray, "baron_icon_bgr": refined_bgr}
 
 
 def filter_unoccluded_gold_frames(frames: list[np.ndarray], anchors: dict[str, np.ndarray]) -> list[np.ndarray]:
@@ -443,12 +530,19 @@ def main() -> None:
     parser.add_argument("--segments", type=Path, default=None, help="Path to .segments.json")
     parser.add_argument("--game", type=int, default=1, help="Game number to sample (default: 1)")
     parser.add_argument("--samples", type=int, default=38, help="Number of evenly spaced in-game frames to sample")
-    parser.add_argument("--anchors-only", action="store_true", help="Only build top gold/tower anchors without touching glyph banks")
+    parser.add_argument("--anchors-only", action="store_true", help="Only build top gold/tower/baron anchors without touching glyph banks")
+    parser.add_argument("--baron-only", action="store_true", help="Only build top Baron Powerplay icon anchor across all games")
     args = parser.parse_args()
 
     video = args.video.resolve()
     seg_path = args.segments or video.with_suffix(".segments.json")
     seg_data = json.loads(seg_path.read_text(encoding="utf-8"))
+
+    if args.baron_only:
+        PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+        build_top_baron_anchors(video, seg_data, PROFILES_DIR)
+        print("Baron-only calibration complete!")
+        return
 
     # Map game in-game window(s) on trimmed timeline (--game 0 samples across ALL games!)
     offset = 0.0
@@ -491,9 +585,10 @@ def main() -> None:
     print(f"Collected {len(std_frames)} standard-HUD frames ({len(all_live_frames)} total live).", flush=True)
 
     PROFILES_DIR.mkdir(parents=True, exist_ok=True)
-    # 0. Build clean coin/logo & turret-icon anchors and reject banner-occluded frames
+    # 0. Build clean coin/logo, turret-icon & Baron Powerplay anchors and reject banner-occluded frames
     anchors = build_top_gold_anchors(std_frames, PROFILES_DIR)
     build_top_tower_anchors(std_frames, PROFILES_DIR)
+    build_top_baron_anchors(video, seg_data, PROFILES_DIR)
     if args.anchors_only:
         print("Anchors-only calibration complete!")
         return

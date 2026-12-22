@@ -8,6 +8,8 @@ import cv2
 import numpy as np
 
 from .layout import (
+    BARON_PROG_BAR_ROIS,
+    BARON_SEARCH_ROIS,
     BLUE_DRAGON_SLOTS,
     RED_DRAGON_SLOTS,
     TOP_GOLD_ANCHOR_ROIS,
@@ -124,6 +126,28 @@ def _classify_left_objective_kind(icon_crop: np.ndarray, clock_sec: int | None) 
     return "baron"
 
 
+def match_baron_powerplay_side(
+    frame: np.ndarray,
+    tmpl_gray: np.ndarray,
+    side: str,
+) -> tuple[float, float, float, tuple[int, int]]:
+    """Match 26x26 Baron head icon inside slide-in corridor & measure lavender progress bar."""
+    x0, y0, x1, y1 = BARON_SEARCH_ROIS[side]
+    roi = frame[y0:y1, x0:x1]
+    roi_g = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    th, tw = tmpl_gray.shape[:2]
+    res = cv2.matchTemplate(roi_g, tmpl_gray, cv2.TM_CCOEFF_NORMED)
+    _, mx, _, loc = cv2.minMaxLoc(res)
+    lx, ly = int(loc[0]), int(loc[1])
+    patch = roi[ly:ly + th, lx:lx + tw]
+    phsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    purp = float(((phsv[:, :, 0] >= 122) & (phsv[:, :, 0] <= 154) & (phsv[:, :, 1] > 55) & (phsv[:, :, 2] > 45)).mean())
+    bx0, by0, bx1, by1 = BARON_PROG_BAR_ROIS[side]
+    bhsv = cv2.cvtColor(frame[by0:by1, bx0:bx1], cv2.COLOR_BGR2HSV)
+    bar_p = float(((bhsv[:, :, 0] >= 122) & (bhsv[:, :, 0] <= 154) & (bhsv[:, :, 1] > 65) & (bhsv[:, :, 2] > 120)).mean())
+    return float(mx), purp, bar_p, (x0 + lx, y0 + ly)
+
+
 class TopZoneExtractor:
     """Extracts Top-Left objectives & Top-Center scoreboard with per-ROI dirty gating."""
 
@@ -133,8 +157,67 @@ class TopZoneExtractor:
         self._cache: dict[str, Any] = {}
         self._gold_anchors: dict[str, np.ndarray] = {}
         self._tower_anchors: dict[str, np.ndarray] = {}
+        self._baron_tmpl_gray: np.ndarray | None = None
         self._load_gold_anchors()
         self._load_tower_anchors()
+        self._load_baron_anchors()
+
+    def _load_baron_anchors(self) -> None:
+        ap = self.reader.profile_dir / "top_baron_anchors.npz"
+        if not ap.exists():
+            return
+        arrs = np.load(str(ap))
+        if "baron_icon_gray" in arrs:
+            self._baron_tmpl_gray = arrs["baron_icon_gray"].astype(np.uint8)
+
+    def detect_baron_powerplay(self, frame: np.ndarray) -> dict[str, Any]:
+        """Detect Blue/Red Baron Powerplay bubble directly from the top-HUD side card."""
+        if self._baron_tmpl_gray is None:
+            return {
+                "baron_active_side": None,
+                "baron_ncc": None,
+                "baron_bar_purple_frac": None,
+                "baron_blue_ncc": None,
+                "baron_red_ncc": None,
+                "baron_blue_purp": None,
+                "baron_red_purp": None,
+                "baron_blue_bar_p": 0.0,
+                "baron_red_bar_p": 0.0,
+                "baron_pos": None,
+            }
+        b_ncc, b_purp, b_bar, b_pos = match_baron_powerplay_side(frame, self._baron_tmpl_gray, "blue")
+        r_ncc, r_purp, r_bar, r_pos = match_baron_powerplay_side(frame, self._baron_tmpl_gray, "red")
+        b_hit = b_ncc >= 0.75 and b_purp >= 0.60
+        r_hit = r_ncc >= 0.75 and r_purp >= 0.60
+        if b_hit and r_hit:
+            active = "blue" if b_ncc >= r_ncc else "red"
+        elif b_hit:
+            active = "blue"
+        elif r_hit:
+            active = "red"
+        else:
+            active = None
+        if active == "blue":
+            best_ncc, best_bar, best_pos = b_ncc, b_bar, b_pos
+        elif active == "red":
+            best_ncc, best_bar, best_pos = r_ncc, r_bar, r_pos
+        else:
+            if b_ncc >= r_ncc:
+                best_ncc, best_bar, best_pos = b_ncc, b_bar, b_pos
+            else:
+                best_ncc, best_bar, best_pos = r_ncc, r_bar, r_pos
+        return {
+            "baron_active_side": active,
+            "baron_ncc": round(best_ncc, 4),
+            "baron_bar_purple_frac": round(best_bar, 4),
+            "baron_blue_ncc": round(b_ncc, 4),
+            "baron_red_ncc": round(r_ncc, 4),
+            "baron_blue_purp": round(b_purp, 4),
+            "baron_red_purp": round(r_purp, 4),
+            "baron_blue_bar_p": round(b_bar, 4),
+            "baron_red_bar_p": round(r_bar, 4),
+            "baron_pos": best_pos,
+        }
 
     def _load_tower_anchors(self) -> None:
         ap = self.reader.profile_dir / "top_tower_anchors.npz"
@@ -509,6 +592,43 @@ class TopZoneExtractor:
             out["kills_check_ok"] = not bool(self._cache.get("_last_kills_flagged", False))
             out["_kills_needs_recheck"] = bool(self._cache.get("_last_kills_flagged", False))
             out["_kills_changed"] = kl_changed_now
+
+        # 2d. Top-HUD Baron Powerplay bubble (Blue left / Red right; no dirty-gating lag for earliest onset!)
+        if not kl_vis:
+            out["baron_active_side"] = self._cache.get("baron_active_side")
+            out["baron_ncc"] = None
+            out["baron_bar_purple_frac"] = None
+            out["baron_occluded"] = True
+            out["baron_second_attempt"] = False
+            out["baron_check_ok"] = True
+            out["_baron_changed"] = False
+            out["_baron_blue_bar_p"] = 0.0
+            out["_baron_red_bar_p"] = 0.0
+        elif self._baron_tmpl_gray is None:
+            out["baron_active_side"] = None
+            out["baron_ncc"] = None
+            out["baron_bar_purple_frac"] = None
+            out["baron_occluded"] = False
+            out["baron_second_attempt"] = False
+            out["baron_check_ok"] = True
+            out["_baron_changed"] = False
+            out["_baron_blue_bar_p"] = 0.0
+            out["_baron_red_bar_p"] = 0.0
+        else:
+            bp = self.detect_baron_powerplay(frame)
+            active = bp["baron_active_side"]
+            prev_active = self._cache.get("baron_active_side")
+            changed_b = active != prev_active
+            self._cache["baron_active_side"] = active
+            out["baron_active_side"] = active
+            out["baron_ncc"] = bp["baron_ncc"]
+            out["baron_bar_purple_frac"] = bp["baron_bar_purple_frac"]
+            out["baron_occluded"] = False
+            out["baron_second_attempt"] = False
+            out["baron_check_ok"] = True
+            out["_baron_changed"] = changed_b
+            out["_baron_blue_bar_p"] = bp["baron_blue_bar_p"]
+            out["_baron_red_bar_p"] = bp["baron_red_bar_p"]
 
         # 3. Team Gold (K) & Global Gold Diff with coin-anchor overlay guard + pill cross-check + candidate retry
         visible, _anchor_ncc = self.is_gold_bar_visible(frame)
