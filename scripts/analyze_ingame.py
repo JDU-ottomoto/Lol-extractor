@@ -30,6 +30,7 @@ import html
 import json
 import multiprocessing
 import os
+import re
 import queue
 import subprocess
 import sys
@@ -54,11 +55,22 @@ from ingame.layout import (  # noqa: E402
     HUD_MODE_TEAMFIGHT,
     HUD_MODE_UNKNOWN,
     JUNGLE_CAMP_COORDS,
+    TOP_GOLD_STRIP,
+    TOP_KILLS_STRIP,
     TOWER_COORDS,
     classify_hud_mode,
     detect_minimap_rect,
 )
+from ingame.gold_reconcile import reconcile_and_verify_gold  # noqa: E402
+from ingame.kill_feed import KillFeedExtractor  # noqa: E402
+from ingame.kills_reconcile import (  # noqa: E402
+    aggregate_kill_feed_events,
+    build_kill_events,
+    encode_kills_strip_png,
+    reconcile_and_verify_kills,
+)
 from ingame.ocr_digits import DigitReader  # noqa: E402
+from ingame.towers_reconcile import encode_tower_strip_png, reconcile_and_verify_towers  # noqa: E402
 from ingame.zone_bottom_center import BottomCenterZoneExtractor, extract_bars_60fps  # noqa: E402
 from ingame.zone_bottom_left import BottomLeftZoneExtractor  # noqa: E402
 from ingame.zone_minimap import MinimapZoneExtractor  # noqa: E402
@@ -114,7 +126,17 @@ def render_progress_bar(done: int, total: int, elapsed: float, prefix: str = "")
 # Worker: Single-Pass 10fps Full 4-Zone + Bars Chunk Extractor
 # ---------------------------------------------------------------------------
 
-def _process_chunk_worker(args_tuple: tuple) -> tuple[int, list[dict[str, Any]], list[tuple[str, float, bytes, dict[str, Any]]]]:
+def _process_chunk_worker(
+    args_tuple: tuple,
+) -> tuple[
+    int,
+    list[dict[str, Any]],
+    list[tuple[str, float, bytes, dict[str, Any]]],
+    list[tuple[float, bytes]],
+    list[tuple[float, bytes]],
+    list[tuple[float, bytes]],
+    list[dict[str, Any]],
+]:
     """Process one chronological chunk [start_sec, end_sec) at target fps in a worker process."""
     (
         chunk_id,
@@ -152,10 +174,28 @@ def _process_chunk_worker(args_tuple: tuple) -> tuple[int, list[dict[str, Any]],
     bl_ex = BottomLeftZoneExtractor(reader, dd_dir, roster_champ_ids)
     bc_ex = BottomCenterZoneExtractor(reader, dd_dir)
     mm_ex = MinimapZoneExtractor(reader, dd_dir, roster_champ_ids)
+    kf_ex = KillFeedExtractor(dd_dir, roster_champ_ids)
 
     bx0, by0, bx1, by1 = BOT_CENTER_CROP
+    gx0, gy0, gx1, gy1 = TOP_GOLD_STRIP
     rows: list[dict[str, Any]] = []
     captured: dict[str, tuple[str, float, bytes, dict[str, Any]]] = {}
+    gold_crops: list[tuple[float, bytes]] = []
+    tower_crops: list[tuple[float, bytes]] = []
+    kill_crops: list[tuple[float, bytes]] = []
+    kill_feed_obs: list[dict[str, Any]] = []
+    saw_first_live = False
+    last_anchor_t = -999.0
+    last_flag_crop_t = -999.0
+    last_tw_anchor_t = -999.0
+    last_tw_flag_t = -999.0
+    prev_obs_tw_strip: tuple[float, bytes] | None = None
+    last_kl_anchor_t = -999.0
+    last_kl_flag_t = -999.0
+    prev_obs_kl_strip: tuple[float, bytes] | None = None
+    MAX_GOLD_CROPS = 140
+    MAX_TOWER_CROPS = 140
+    MAX_KILL_CROPS = 160
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     idx = 0
@@ -190,6 +230,72 @@ def _process_chunk_worker(args_tuple: tuple) -> tuple[int, list[dict[str, Any]],
                 row.update(bl_ex.extract(frame))
                 row.update(bc_ex.extract(frame, hud_mode))
                 row.update(mm_ex.extract(frame, t_sec))
+
+                # Buffer compact 360x62 TOP_GOLD_STRIP PNG for Stage-2 Windows OCR second attempt
+                if len(gold_crops) < MAX_GOLD_CROPS and not row.get("gold_occluded", False):
+                    need_buf = False
+                    if not saw_first_live:
+                        saw_first_live = True
+                        need_buf = True
+                        last_anchor_t = t_sec
+                    elif t_sec - last_anchor_t >= 120.0:
+                        need_buf = True
+                        last_anchor_t = t_sec
+                    elif row.get("_gold_needs_recheck") and (t_sec - last_flag_crop_t >= 0.5):
+                        need_buf = True
+                        last_flag_crop_t = t_sec
+                    if need_buf:
+                        ok_g, enc_g = cv2.imencode(".png", frame[gy0:gy1, gx0:gx1])
+                        if ok_g:
+                            gold_crops.append((t_sec, enc_g.tobytes()))
+
+                # Buffer compact 132x44 tower strips for Stage-2 transition verification
+                if not row.get("towers_occluded", False):
+                    need_tw_buf = False
+                    if prev_obs_tw_strip is None:
+                        need_tw_buf = True
+                        last_tw_anchor_t = t_sec
+                    elif t_sec - last_tw_anchor_t >= 120.0:
+                        need_tw_buf = True
+                        last_tw_anchor_t = t_sec
+                    elif row.get("_towers_changed"):
+                        need_tw_buf = True
+                        if len(tower_crops) < MAX_TOWER_CROPS:
+                            tower_crops.append(prev_obs_tw_strip)
+                    elif row.get("_towers_needs_recheck") and (t_sec - last_tw_flag_t >= 0.5):
+                        need_tw_buf = True
+                        last_tw_flag_t = t_sec
+                    tw_png = encode_tower_strip_png(frame) if (need_tw_buf or row.get("_towers_changed") or prev_obs_tw_strip is None) else None
+                    if tw_png is not None:
+                        prev_obs_tw_strip = (t_sec, tw_png)
+                        if need_tw_buf and len(tower_crops) < MAX_TOWER_CROPS:
+                            tower_crops.append((t_sec, tw_png))
+
+                # Buffer compact 128x44 kill strips for Stage-2 transition verification
+                if not row.get("kills_occluded", False):
+                    need_kl_buf = False
+                    if prev_obs_kl_strip is None:
+                        need_kl_buf = True
+                        last_kl_anchor_t = t_sec
+                    elif t_sec - last_kl_anchor_t >= 120.0:
+                        need_kl_buf = True
+                        last_kl_anchor_t = t_sec
+                    elif row.get("_kills_changed"):
+                        need_kl_buf = True
+                        if len(kill_crops) < MAX_KILL_CROPS:
+                            kill_crops.append(prev_obs_kl_strip)
+                    elif row.get("_kills_needs_recheck") and (t_sec - last_kl_flag_t >= 0.5):
+                        need_kl_buf = True
+                        last_kl_flag_t = t_sec
+                    kl_png = encode_kills_strip_png(frame) if (need_kl_buf or row.get("_kills_changed") or prev_obs_kl_strip is None) else None
+                    if kl_png is not None:
+                        prev_obs_kl_strip = (t_sec, kl_png)
+                        if need_kl_buf and len(kill_crops) < MAX_KILL_CROPS:
+                            kill_crops.append((t_sec, kl_png))
+
+                kf_hits = kf_ex.extract(frame, t_sec)
+                if kf_hits:
+                    kill_feed_obs.extend(kf_hits)
             else:
                 row["minimap_mode"] = detect_minimap_rect(frame)[0]
 
@@ -217,7 +323,7 @@ def _process_chunk_worker(args_tuple: tuple) -> tuple[int, list[dict[str, Any]],
         except subprocess.TimeoutExpired:
             proc.kill()
 
-    return chunk_id, rows, list(captured.values())
+    return chunk_id, rows, list(captured.values()), gold_crops, tower_crops, kill_crops, kill_feed_obs
 
 
 def run_parallel_10fps_extraction(
@@ -229,7 +335,14 @@ def run_parallel_10fps_extraction(
     workers: int,
     roster_champ_ids: list[str],
     dd_dir: Path,
-) -> tuple[list[dict[str, Any]], list[tuple[str, float, np.ndarray, dict[str, Any]]]]:
+) -> tuple[
+    list[dict[str, Any]],
+    list[tuple[str, float, np.ndarray, dict[str, Any]]],
+    dict[str, Any],
+    dict[str, Any],
+    dict[str, Any],
+    list[dict[str, Any]],
+]:
     """Run single-pass 10fps extraction across parallel chunks with live progress bar + ETA."""
     dur = max(0.5, end_sec - start_sec)
     total_frames_est = int(round(dur * fps))
@@ -258,16 +371,27 @@ def run_parallel_10fps_extraction(
 
     all_rows_by_chunk: dict[int, list[dict[str, Any]]] = {}
     all_caps_raw: list[tuple[str, float, bytes, dict[str, Any]]] = []
+    all_gold_crops: dict[float, bytes] = {}
+    all_tower_crops: dict[float, bytes] = {}
+    all_kill_crops: dict[float, bytes] = {}
+    all_kill_feed_obs: list[dict[str, Any]] = []
+    chunk_start_t_secs: list[float] = []
 
     if n_workers == 1:
-        # Run inline without ProcessPool overhead when 1 worker
-        q_local: queue.Queue = queue.Queue()
-        # Stream with inline live progress
-        chunk_id, rows, caps = _run_single_worker_with_progress(
+        chunk_id, rows, caps, g_crops, t_crops, k_crops, kf_obs = _run_single_worker_with_progress(
             video, start_sec, end_sec, fps, hwaccel, roster_champ_ids, dd_dir, all_targets, total_frames_est
         )
         all_rows_by_chunk[chunk_id] = rows
         all_caps_raw.extend(caps)
+        if rows:
+            chunk_start_t_secs.append(float(rows[0]["t_sec"]))
+        for ts_c, png_b in g_crops:
+            all_gold_crops[float(ts_c)] = png_b
+        for ts_c, png_b in t_crops:
+            all_tower_crops[float(ts_c)] = png_b
+        for ts_c, png_b in k_crops:
+            all_kill_crops[float(ts_c)] = png_b
+        all_kill_feed_obs.extend(kf_obs)
     else:
         manager = multiprocessing.Manager()
         prog_q = manager.Queue()
@@ -310,9 +434,18 @@ def run_parallel_10fps_extraction(
                 time.sleep(0.15)
 
             for f in futs:
-                cid, rows, caps = f.result()
+                cid, rows, caps, g_crops, t_crops, k_crops, kf_obs = f.result()
                 all_rows_by_chunk[cid] = rows
                 all_caps_raw.extend(caps)
+                if rows:
+                    chunk_start_t_secs.append(float(rows[0]["t_sec"]))
+                for ts_c, png_b in g_crops:
+                    all_gold_crops[float(ts_c)] = png_b
+                for ts_c, png_b in t_crops:
+                    all_tower_crops[float(ts_c)] = png_b
+                for ts_c, png_b in k_crops:
+                    all_kill_crops[float(ts_c)] = png_b
+                all_kill_feed_obs.extend(kf_obs)
 
         print("  " + render_progress_bar(done_frames, max(done_frames, total_frames_est), time.time() - t0), flush=True)
         manager.shutdown()
@@ -322,8 +455,23 @@ def run_parallel_10fps_extraction(
     for cid in sorted(all_rows_by_chunk.keys()):
         merged_rows.extend(all_rows_by_chunk[cid])
     merged_rows.sort(key=lambda r: r["t_sec"])
+    t_to_idx: dict[float, int] = {}
     for idx, r in enumerate(merged_rows):
         r["sample_idx"] = idx
+        t_to_idx[float(r["t_sec"])] = idx
+
+    # Stage-2 global team gold verification, top-HUD tower reconciliation & kill reconciliation + feed tracking
+    chunk_start_indices = sorted({t_to_idx[t] for t in chunk_start_t_secs if t in t_to_idx})
+    crop_cache = {t_to_idx[t]: b for t, b in all_gold_crops.items() if t in t_to_idx}
+    tower_crop_cache = {t_to_idx[t]: b for t, b in all_tower_crops.items() if t in t_to_idx}
+    kill_crop_cache = {t_to_idx[t]: b for t, b in all_kill_crops.items() if t in t_to_idx}
+    print(f"  Running Stage-2 gold reconciliation ({len(crop_cache)} buffered strips)...", flush=True)
+    gold_qa = reconcile_and_verify_gold(merged_rows, video, chunk_start_indices, crop_cache)
+    print(f"  Running Stage-2 tower reconciliation ({len(tower_crop_cache)} buffered strips)...", flush=True)
+    towers_qa = reconcile_and_verify_towers(merged_rows, video, chunk_start_indices, tower_crop_cache)
+    print(f"  Running Stage-2 kills reconciliation ({len(kill_crop_cache)} buffered strips, {len(all_kill_feed_obs)} feed hits)...", flush=True)
+    kills_qa = reconcile_and_verify_kills(merged_rows, video, chunk_start_indices, kill_crop_cache)
+    kf_events = aggregate_kill_feed_events(all_kill_feed_obs, game_end_sec=end_sec)
 
     # Deduplicate captured verification frames (keep 1 per label) and decode JPEG back to BGR
     seen_lbls: set[str] = set()
@@ -337,7 +485,7 @@ def run_parallel_10fps_extraction(
         if im is not None:
             decoded_caps.append((lbl, t_s, im, rdict))
 
-    return merged_rows, decoded_caps
+    return merged_rows, decoded_caps, gold_qa, towers_qa, kills_qa, kf_events
 
 
 def _run_single_worker_with_progress(
@@ -350,7 +498,15 @@ def _run_single_worker_with_progress(
     dd_dir: Path,
     capture_targets: list[tuple[str, str, str, float]],
     total_frames_est: int,
-) -> tuple[int, list[dict[str, Any]], list[tuple[str, float, bytes, dict[str, Any]]]]:
+) -> tuple[
+    int,
+    list[dict[str, Any]],
+    list[tuple[str, float, bytes, dict[str, Any]]],
+    list[tuple[float, bytes]],
+    list[tuple[float, bytes]],
+    list[tuple[float, bytes]],
+    list[dict[str, Any]],
+]:
     """Single-worker path with direct inline progress bar + ETA."""
     dur = max(0.2, end_sec - start_sec)
     frame_bytes = BASE_W * BASE_H * 3
@@ -371,10 +527,28 @@ def _run_single_worker_with_progress(
     bl_ex = BottomLeftZoneExtractor(reader, dd_dir, roster_champ_ids)
     bc_ex = BottomCenterZoneExtractor(reader, dd_dir)
     mm_ex = MinimapZoneExtractor(reader, dd_dir, roster_champ_ids)
+    kf_ex = KillFeedExtractor(dd_dir, roster_champ_ids)
     bx0, by0, bx1, by1 = BOT_CENTER_CROP
+    gx0, gy0, gx1, gy1 = TOP_GOLD_STRIP
 
     rows: list[dict[str, Any]] = []
     captured: dict[str, tuple[str, float, bytes, dict[str, Any]]] = {}
+    gold_crops: list[tuple[float, bytes]] = []
+    tower_crops: list[tuple[float, bytes]] = []
+    kill_crops: list[tuple[float, bytes]] = []
+    kill_feed_obs: list[dict[str, Any]] = []
+    saw_first_live = False
+    last_anchor_t = -999.0
+    last_flag_crop_t = -999.0
+    last_tw_anchor_t = -999.0
+    last_tw_flag_t = -999.0
+    prev_obs_tw_strip: tuple[float, bytes] | None = None
+    last_kl_anchor_t = -999.0
+    last_kl_flag_t = -999.0
+    prev_obs_kl_strip: tuple[float, bytes] | None = None
+    MAX_GOLD_CROPS = 140
+    MAX_TOWER_CROPS = 140
+    MAX_KILL_CROPS = 160
     t0 = time.time()
     last_print = 0.0
 
@@ -400,6 +574,70 @@ def _run_single_worker_with_progress(
                 row.update(bl_ex.extract(frame))
                 row.update(bc_ex.extract(frame, hud_mode))
                 row.update(mm_ex.extract(frame, t_sec))
+
+                if len(gold_crops) < MAX_GOLD_CROPS and not row.get("gold_occluded", False):
+                    need_buf = False
+                    if not saw_first_live:
+                        saw_first_live = True
+                        need_buf = True
+                        last_anchor_t = t_sec
+                    elif t_sec - last_anchor_t >= 120.0:
+                        need_buf = True
+                        last_anchor_t = t_sec
+                    elif row.get("_gold_needs_recheck") and (t_sec - last_flag_crop_t >= 0.5):
+                        need_buf = True
+                        last_flag_crop_t = t_sec
+                    if need_buf:
+                        ok_g, enc_g = cv2.imencode(".png", frame[gy0:gy1, gx0:gx1])
+                        if ok_g:
+                            gold_crops.append((t_sec, enc_g.tobytes()))
+
+                if not row.get("towers_occluded", False):
+                    need_tw_buf = False
+                    if prev_obs_tw_strip is None:
+                        need_tw_buf = True
+                        last_tw_anchor_t = t_sec
+                    elif t_sec - last_tw_anchor_t >= 120.0:
+                        need_tw_buf = True
+                        last_tw_anchor_t = t_sec
+                    elif row.get("_towers_changed"):
+                        need_tw_buf = True
+                        if len(tower_crops) < MAX_TOWER_CROPS:
+                            tower_crops.append(prev_obs_tw_strip)
+                    elif row.get("_towers_needs_recheck") and (t_sec - last_tw_flag_t >= 0.5):
+                        need_tw_buf = True
+                        last_tw_flag_t = t_sec
+                    tw_png = encode_tower_strip_png(frame) if (need_tw_buf or row.get("_towers_changed") or prev_obs_tw_strip is None) else None
+                    if tw_png is not None:
+                        prev_obs_tw_strip = (t_sec, tw_png)
+                        if need_tw_buf and len(tower_crops) < MAX_TOWER_CROPS:
+                            tower_crops.append((t_sec, tw_png))
+
+                # Buffer compact 128x44 kill strips for Stage-2 transition verification
+                if not row.get("kills_occluded", False):
+                    need_kl_buf = False
+                    if prev_obs_kl_strip is None:
+                        need_kl_buf = True
+                        last_kl_anchor_t = t_sec
+                    elif t_sec - last_kl_anchor_t >= 120.0:
+                        need_kl_buf = True
+                        last_kl_anchor_t = t_sec
+                    elif row.get("_kills_changed"):
+                        need_kl_buf = True
+                        if len(kill_crops) < MAX_KILL_CROPS:
+                            kill_crops.append(prev_obs_kl_strip)
+                    elif row.get("_kills_needs_recheck") and (t_sec - last_kl_flag_t >= 0.5):
+                        need_kl_buf = True
+                        last_kl_flag_t = t_sec
+                    kl_png = encode_kills_strip_png(frame) if (need_kl_buf or row.get("_kills_changed") or prev_obs_kl_strip is None) else None
+                    if kl_png is not None:
+                        prev_obs_kl_strip = (t_sec, kl_png)
+                        if need_kl_buf and len(kill_crops) < MAX_KILL_CROPS:
+                            kill_crops.append((t_sec, kl_png))
+
+                kf_hits = kf_ex.extract(frame, t_sec)
+                if kf_hits:
+                    kill_feed_obs.extend(kf_hits)
             else:
                 row["minimap_mode"] = detect_minimap_rect(frame)[0]
             rows.append(row)
@@ -423,7 +661,7 @@ def _run_single_worker_with_progress(
         except subprocess.TimeoutExpired:
             proc.kill()
     print("  " + render_progress_bar(idx, max(idx, total_frames_est), time.time() - t0), flush=True)
-    return 0, rows, list(captured.values())
+    return 0, rows, list(captured.values()), gold_crops, tower_crops, kill_crops, kill_feed_obs
 
 
 # ---------------------------------------------------------------------------
@@ -530,15 +768,22 @@ def _img_data_uri(path: Path) -> str:
     return f"data:{mime};base64,{b64}"
 
 
-def extract_timeline_events(df_10: pd.DataFrame, blue_team: str, red_team: str) -> list[dict[str, Any]]:
-    """Extract clean debounced Kill, Tower, Drake, Voidgrub, and Baron events from the 10fps Parquet."""
+def extract_timeline_events(
+    df_10: pd.DataFrame,
+    blue_team: str,
+    red_team: str,
+    roster: list[dict[str, Any]] | None = None,
+    kill_feed_events: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Extract clean debounced Kill (with kill-feed fusion), Tower, Drake, Voidgrub, and Baron events."""
     if df_10.empty:
-        return []
+        return [], {}
     live = df_10[df_10["hud_mode"].isin([HUD_MODE_STANDARD, HUD_MODE_TEAMFIGHT])].reset_index(drop=True)
     if live.empty:
-        return []
+        return [], {}
 
     events: list[dict[str, Any]] = []
+    kf_stats: dict[str, int] = {}
 
     def scan_monotonic(col: str, ev_type: str, side: str, max_step: int = 5, max_val: int = 99, max_clk: int | None = None):
         if col not in live.columns:
@@ -605,10 +850,69 @@ def extract_timeline_events(df_10: pd.DataFrame, blue_team: str, red_team: str) 
                 cand = None
                 streak = 0
 
-    scan_monotonic("blue_kills", "kill", "blue", max_step=5, max_val=99)
-    scan_monotonic("red_kills", "kill", "red", max_step=5, max_val=99)
-    scan_monotonic("blue_towers", "tower", "blue", max_step=3, max_val=11)
-    scan_monotonic("red_towers", "tower", "red", max_step=3, max_val=11)
+    def scan_tower_events(col: str, side: str) -> None:
+        if col not in live.columns:
+            return
+        if "towers_occluded" in live.columns:
+            obs = live[~live["towers_occluded"].fillna(False).astype(bool)].reset_index(drop=True)
+        else:
+            obs = live
+        if obs.empty:
+            return
+        cur: int | None = None
+        cand: int | None = None
+        streak = 0
+        team = blue_team if side == "blue" else red_team
+        n_obs = len(obs)
+        for idx, r in obs.iterrows():
+            v = r[col]
+            if pd.isna(v):
+                continue
+            iv = int(v)
+            if iv < 0 or iv > 11:
+                continue
+            if cur is None:
+                cur = iv
+                continue
+            if iv > cur:
+                if cand == iv:
+                    streak += 1
+                else:
+                    cand = iv
+                    streak = 1
+                is_end_hold = (idx == n_obs - 1 and streak >= 2)
+                if streak >= 5 or is_end_hold:
+                    r0 = obs.iloc[max(0, idx - streak + 1)]
+                    t_s = round(float(r0["t_sec"]), 1)
+                    clk0 = int(r0["game_clock_sec"]) if pd.notna(r0.get("game_clock_sec")) else None
+                    detail = "during_replay" if (iv - cur) > 1 else ""
+                    for v_k in range(cur + 1, iv + 1):
+                        events.append({
+                            "t_sec": t_s,
+                            "t_hms": fmt_hms(t_s),
+                            "game_clock_sec": clk0,
+                            "type": "tower",
+                            "side": side,
+                            "team": team,
+                            "value": v_k,
+                            "detail": detail,
+                            "label": f"{team} Tower #{v_k}",
+                        })
+                    cur = iv
+                    cand = None
+                    streak = 0
+            else:
+                cand = None
+                streak = 0
+
+    if roster is not None:
+        kill_evs, kf_stats = build_kill_events(live, kill_feed_events or [], roster, blue_team, red_team)
+        events.extend(kill_evs)
+    else:
+        scan_monotonic("blue_kills", "kill", "blue", max_step=5, max_val=99)
+        scan_monotonic("red_kills", "kill", "red", max_step=5, max_val=99)
+    scan_tower_events("blue_towers", "blue")
+    scan_tower_events("red_towers", "red")
     scan_monotonic("blue_grubs", "grub", "blue", max_step=2, max_val=3, max_clk=15 * 60)
     scan_monotonic("red_grubs", "grub", "red", max_step=2, max_val=3, max_clk=15 * 60)
     scan_monotonic("blue_dragon_count", "dragon", "blue", max_step=1, max_val=4)
@@ -651,7 +955,7 @@ def extract_timeline_events(df_10: pd.DataFrame, blue_team: str, red_team: str) 
                 streak = 0
 
     events.sort(key=lambda e: e["t_sec"])
-    return events
+    return events, kf_stats
 
 
 def generate_ingame_html_viewer(
@@ -666,7 +970,7 @@ def generate_ingame_html_viewer(
     roster = meta["roster"]
     icon_map = {p["champion_id"]: _img_data_uri(dd_dir / "icons" / f"{p['champion_id']}.png") for p in roster}
     med_map_uri = _img_data_uri(ROOT_DIR / "scripts" / "profiles" / "worlds_2026_ingame" / "minimap_terrain_median.png")
-    events = meta.get("events") or extract_timeline_events(df_10, meta["blue_team"], meta["red_team"])
+    events = meta.get("events") or extract_timeline_events(df_10, meta["blue_team"], meta["red_team"], roster=roster)[0]
 
     # Compute Teamfight HUD intervals for timeline bands
     tf_intervals: list[list[float]] = []
@@ -800,15 +1104,76 @@ def generate_ingame_html_viewer(
         }
         samples.append(obj)
 
-    try:
-        rel_video = os.path.relpath(video_path, out_path.parent).replace("\\", "/")
-    except ValueError:
-        rel_video = video_path.name
+    local_game_mp4 = out_path.parent / f"{video_path.stem}.g{meta['game']}.mp4"
+    if local_game_mp4.exists():
+        rel_video = local_game_mp4.name
+    else:
+        try:
+            rel_video = os.path.relpath(video_path, out_path.parent).replace("\\", "/")
+        except ValueError:
+            rel_video = video_path.name
+
+    # Auto-load sibling draft feed so Pick Phase view, coaches, bans, picks & swaps are embedded
+    draft_game: dict[str, Any] | None = None
+    champ_names: dict[str, str] = {}
+    base_stem = re.sub(r"\.g\d+$", "", video_path.stem)
+    game_num = int(meta["game"])
+    draft_candidates = [
+        out_path.parent / f"{base_stem}.g{game_num}.draft_feed.json",
+        out_path.parent / f"{video_path.stem}.draft_feed.json",
+        out_path.parent / f"{base_stem}.draft_feed.json",
+        video_path.parent / f"{base_stem}.draft_feed.json",
+        ROOT_DIR / "outputs" / f"{base_stem}.draft_feed.json",
+    ]
+    for cand in draft_candidates:
+        if not cand.exists():
+            continue
+        try:
+            df_raw = json.loads(cand.read_text(encoding="utf-8"))
+            if "game" in df_raw and isinstance(df_raw["game"], dict) and int(df_raw["game"].get("game", game_num)) == game_num:
+                draft_game = df_raw["game"]
+            elif "games" in df_raw and isinstance(df_raw["games"], list):
+                for g_obj in df_raw["games"]:
+                    if int(g_obj.get("game", -1)) == game_num:
+                        draft_game = g_obj
+                        break
+            if draft_game is not None:
+                break
+        except Exception:
+            continue
+
+    if draft_game is not None:
+        for side_key in ("blue_side", "red_side"):
+            side_obj = draft_game.get(side_key) or {}
+            for b in side_obj.get("bans") or []:
+                cid = b.get("champion_id")
+                if cid:
+                    champ_names[cid] = b.get("champion_name") or cid
+            for p in side_obj.get("players") or []:
+                cid = p.get("champion_id")
+                if cid:
+                    champ_names[cid] = p.get("champion_name") or cid
+        for cid in sorted(champ_names):
+            if cid not in icon_map or not icon_map[cid]:
+                ic_p = dd_dir / "icons" / f"{cid}.png"
+                if ic_p.exists():
+                    icon_map[cid] = _img_data_uri(ic_p)
+
+    # Determine pick_end_sec & total_vid_end_sec dynamically from draft / meta
+    if draft_game is not None and draft_game.get("draft_end_sec") is not None:
+        pick_end_sec = float(draft_game["draft_end_sec"])
+    else:
+        pick_end_sec = max(0.0, float(meta["window_start_sec"]) - 40.0)
+    vid_end_sec = max(float(meta["window_end_sec"]), float(meta["window_end_sec"]) + 12.0)
 
     payload = json.dumps(
         {
             "meta": meta,
             "icons": icon_map,
+            "champ_names": champ_names,
+            "draft": draft_game,
+            "pick_end_sec": pick_end_sec,
+            "vid_end_sec": vid_end_sec,
             "map_bg": med_map_uri,
             "towers": {k: {"side": v[0], "tier": v[2], "x": v[3], "y": v[4]} for k, v in TOWER_COORDS.items()},
             "camps": {k: {"x": v[0], "y": v[1]} for k, v in JUNGLE_CAMP_COORDS.items()},
@@ -821,363 +1186,17 @@ def generate_ingame_html_viewer(
     ).replace("</", "<\\/")
 
     title = html.escape(f"In-Game HUD Telemetry POC — Game {meta['game']} ({meta['blue_team']} vs {meta['red_team']})")
-
-    doc = f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>{title}</title>
-<style>
-  :root {{ --bg:#0a0d13; --p1:#121722; --p2:#192131; --bd:#273247; --tx:#edf2f8; --mu:#8ea0ba; --bl:#3b82f6; --rd:#ef4444; --gd:#f5c451; --gr:#22c55e; --pr:#a855f7; }}
-  * {{ box-sizing:border-box; }}
-  body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--tx); }}
-  header {{ display:flex; align-items:center; justify-content:space-between; padding:10px 16px; background:var(--p1); border-bottom:1px solid var(--bd); font-size:13px; }}
-  .brand {{ font-weight:800; color:var(--gd); letter-spacing:.04em; }}
-  .badge {{ padding:3px 8px; border-radius:4px; background:var(--p2); border:1px solid var(--bd); font-size:11px; color:var(--mu); }}
-  main {{ display:grid; grid-template-columns:minmax(0,1.25fr) minmax(440px,1fr); gap:12px; padding:12px; align-items:start; }}
-  @media (max-width:1200px) {{ main {{ grid-template-columns:1fr; }} }}
-  .card {{ background:var(--p1); border:1px solid var(--bd); border-radius:10px; overflow:hidden; margin-bottom:12px; }}
-  video {{ width:100%; display:block; background:#000; max-height:56vh; }}
-  .bar-row {{ display:flex; justify-content:space-between; align-items:center; padding:8px 12px; border-top:1px solid var(--bd); font-size:12px; color:var(--mu); }}
-  .top-hud {{ display:grid; grid-template-columns:1fr auto 1fr; gap:10px; align-items:center; padding:12px 14px; border-bottom:1px solid var(--bd); }}
-  .t-side {{ display:flex; flex-direction:column; gap:4px; }}
-  .t-side.r {{ align-items:flex-end; text-align:right; }}
-  .t-tag {{ font-size:20px; font-weight:800; }}
-  .t-stats {{ font-size:12px; color:var(--mu); }}
-  .t-mid {{ text-align:center; }}
-  .score {{ font-size:24px; font-weight:800; font-variant-numeric:tabular-nums; }}
-  .clk {{ font-size:13px; color:var(--gd); font-weight:700; font-variant-numeric:tabular-nums; }}
-  .obj-strip {{ display:flex; justify-content:space-between; padding:7px 14px; background:var(--p2); font-size:11px; color:var(--mu); border-bottom:1px solid var(--bd); flex-wrap:wrap; gap:8px; }}
-  .roster {{ padding:10px 12px; display:flex; flex-direction:column; gap:6px; }}
-  .lane-row {{ display:grid; grid-template-columns:1fr 56px 1fr; gap:6px; align-items:center; }}
-  .pbox {{ display:grid; grid-template-columns:34px 1fr; gap:7px; align-items:center; padding:5px 7px; background:var(--p2); border-radius:6px; border:1px solid var(--bd); }}
-  .pbox.b {{ border-left:3px solid var(--bl); }}
-  .pbox.r {{ border-right:3px solid var(--rd); grid-template-columns:1fr 34px; text-align:right; }}
-  .pbox.r img {{ order:2; }}
-  .pbox img {{ width:34px; height:34px; border-radius:5px; }}
-  .pname {{ font-size:11px; font-weight:700; display:flex; justify-content:space-between; gap:4px; }}
-  .pbox.r .pname {{ flex-direction:row-reverse; }}
-  .bars {{ display:flex; flex-direction:column; gap:2px; margin-top:3px; }}
-  .btrack {{ height:4px; background:#0b0f17; border-radius:2px; overflow:hidden; }}
-  .bfill {{ height:100%; }}
-  .bfill.xp {{ background:var(--pr); }}
-  .bfill.hp {{ background:var(--gr); }}
-  .bfill.mp {{ background:#38bdf8; }}
-  .pmeta {{ font-size:10px; color:var(--mu); margin-top:2px; font-variant-numeric:tabular-nums; }}
-  .lgd {{ text-align:center; font-size:11px; font-weight:700; font-variant-numeric:tabular-nums; }}
-  .lower-grid {{ display:grid; grid-template-columns:1fr 276px; gap:12px; padding:12px; border-top:1px solid var(--bd); }}
-  @media (max-width:720px) {{ .lower-grid {{ grid-template-columns:1fr; }} }}
-  .sel-box {{ background:var(--p2); border:1px solid var(--bd); border-radius:8px; padding:10px; font-size:12px; }}
-  .sel-grid {{ display:grid; grid-template-columns:1fr 1fr; gap:4px 10px; margin-top:6px; font-size:11px; color:var(--mu); }}
-  .map-wrap {{ position:relative; width:270px; height:270px; border:1px solid var(--bd); border-radius:6px; overflow:hidden; background:#000; }}
-  .map-wrap svg {{ position:absolute; inset:0; width:100%; height:100%; }}
-  .btn {{ background:var(--p2); color:var(--tx); border:1px solid var(--bd); padding:5px 10px; border-radius:6px; cursor:pointer; font-size:12px; }}
-  .tl-card {{ margin:0 12px 12px; }}
-  .tl-head {{ display:flex; align-items:center; justify-content:space-between; gap:10px; padding:9px 14px; border-bottom:1px solid var(--bd); flex-wrap:wrap; }}
-  .tl-filters {{ display:flex; gap:5px; flex-wrap:wrap; }}
-  .fbtn {{ background:var(--p2); color:var(--mu); border:1px solid var(--bd); padding:3px 9px; border-radius:999px; font-size:11px; cursor:pointer; font-weight:600; }}
-  .fbtn.active {{ color:#fff; border-color:var(--gd); background:#252d40; }}
-  .tl-svg-wrap {{ padding:10px 14px 6px; position:relative; }}
-  .tl-svg {{ width:100%; height:92px; display:block; cursor:pointer; background:#0c1018; border-radius:6px; border:1px solid var(--bd); }}
-  .ev-feed {{ display:flex; gap:6px; flex-wrap:wrap; padding:8px 14px 12px; max-height:140px; overflow-y:auto; }}
-  .ev-chip {{ display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:999px; background:var(--p2); border:1px solid var(--bd); color:var(--tx); font-size:11px; cursor:pointer; }}
-  .ev-chip:hover {{ border-color:var(--gd); }}
-  .ev-chip.blue {{ border-left:3px solid var(--bl); }}
-  .ev-chip.red {{ border-left:3px solid var(--rd); }}
-  .ev-chip.neutral {{ border-left:3px solid var(--pr); }}
-  .ev-chip.active {{ background:#26324a; border-color:var(--gd); }}
-  .ev-chip .et {{ color:var(--mu); font-variant-numeric:tabular-nums; font-size:10px; }}
-</style>
-</head>
-<body>
-<header>
-  <div class="brand">WORLDS 2026 IN-GAME TELEMETRY POC &bull; GAME {meta['game']} ({html.escape(meta['blue_team'])} vs {html.escape(meta['red_team'])})</div>
-  <div style="display:flex;gap:8px;align-items:center">
-    <span class="badge">10fps Full 4-Zone HUD &bull; {meta['rows_10fps']:,} samples</span>
-    <button class="btn" id="jumpStart">Jump to Game Start</button>
-    <label class="btn">Load MP4 <input id="fp" type="file" accept="video/*" hidden /></label>
-  </div>
-</header>
-<main>
-  <div>
-    <div class="card">
-      <video id="vid" controls preload="metadata" src="{html.escape(rel_video)}"></video>
-      <div class="bar-row">
-        <span id="vTime">Video: 0:00:00</span>
-        <span id="modeBadge" class="badge">MODE: —</span>
-      </div>
-    </div>
-    <div class="card">
-      <div class="lower-grid">
-        <div class="sel-box" id="selBox">Selected Champion: —</div>
-        <div>
-          <div class="map-wrap">
-            <img id="mapBg" style="width:270px;height:270px;opacity:.62;display:block" />
-            <svg id="mapSvg" viewBox="0 0 270 270"></svg>
-          </div>
-          <div id="minionsTxt" style="font-size:10px;color:var(--mu);margin-top:6px"></div>
-        </div>
-      </div>
-    </div>
-  </div>
-  <div class="card">
-    <div class="top-hud" id="topHud"></div>
-    <div class="obj-strip" id="objStrip"></div>
-    <div class="roster" id="rosterBox"></div>
-  </div>
-</main>
-<div class="card tl-card">
-  <div class="tl-head">
-    <span style="font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--gd)">INTERACTIVE GAME TIMELINE &bull; GOLD DIFF + EVENTS (click bar or event to seek)</span>
-    <div class="tl-filters" id="tlFilters">
-      <button class="fbtn active" data-f="all">All</button>
-      <button class="fbtn" data-f="kill">Kills</button>
-      <button class="fbtn" data-f="tower">Towers</button>
-      <button class="fbtn" data-f="dragon">Drakes</button>
-      <button class="fbtn" data-f="baron">Baron / Grubs</button>
-    </div>
-  </div>
-  <div class="tl-svg-wrap">
-    <svg id="tlSvg" class="tl-svg" viewBox="0 0 1000 92" preserveAspectRatio="none"></svg>
-  </div>
-  <div class="ev-feed" id="evFeed"></div>
-</div>
-<script>
-const D = {payload};
-const vid = document.getElementById('vid');
-const mapBg = document.getElementById('mapBg');
-const mapSvg = document.getElementById('mapSvg');
-const topHud = document.getElementById('topHud');
-const objStrip = document.getElementById('objStrip');
-const rosterBox = document.getElementById('rosterBox');
-const selBox = document.getElementById('selBox');
-const minionsTxt = document.getElementById('minionsTxt');
-const vTime = document.getElementById('vTime');
-const modeBadge = document.getElementById('modeBadge');
-const tlSvg = document.getElementById('tlSvg');
-const evFeed = document.getElementById('evFeed');
-const tlFilters = document.getElementById('tlFilters');
-mapBg.src = D.map_bg || '';
-
-let focusIdx = 0;
-let activeFilter = 'all';
-
-function tToX(t) {{
-  const t0 = D.meta.window_start_sec, t1 = D.meta.window_end_sec;
-  return Math.max(0, Math.min(1000, ((t - t0) / Math.max(1, t1 - t0)) * 1000));
-}}
-
-function matchFilter(ev) {{
-  if (activeFilter === 'all') return true;
-  if (activeFilter === 'baron') return ev.type === 'baron' || ev.type === 'grub';
-  return ev.type === activeFilter;
-}}
-
-function renderTimeline(curT) {{
-  const t0 = D.meta.window_start_sec, t1 = D.meta.window_end_sec;
-  let svg = '';
-  // Teamfight & replay background bands
-  for (const [a, b] of (D.tf_intervals || [])) {{
-    const x0 = tToX(a), x1 = tToX(b);
-    svg += `<rect x="${{x0}}" y="0" width="${{Math.max(2, x1-x0)}}" height="92" fill="#f5c451" opacity="0.12"><title>Teamfight HUD</title></rect>`;
-  }}
-  for (const [a, b] of (D.meta.replay_intervals_sec || [])) {{
-    const x0 = tToX(a), x1 = tToX(b);
-    svg += `<rect x="${{x0}}" y="0" width="${{Math.max(2, x1-x0)}}" height="92" fill="#94a3b8" opacity="0.14"><title>Replay</title></rect>`;
-  }}
-  // Zero baseline for gold diff
-  svg += `<line x1="0" y1="46" x2="1000" y2="46" stroke="#273247" stroke-width="1" />`;
-  // Gold diff curve
-  const gd = D.gd_curve || [];
-  if (gd.length > 1) {{
-    const maxG = Math.max(3, ...gd.map(p => Math.abs(p[1])));
-    const pts = gd.map(p => `${{tToX(p[0]).toFixed(1)}},${{(46 - (p[1]/maxG)*34).toFixed(1)}}`).join(' ');
-    svg += `<polyline fill="none" stroke="#60a5fa" stroke-width="1.6" points="${{pts}}" opacity="0.9" />`;
-    svg += `<text x="6" y="13" font-size="9" fill="#60a5fa">+${{maxG.toFixed(0)}}K ${{D.meta.blue_team}}</text>`;
-    svg += `<text x="6" y="86" font-size="9" fill="#f87171">+${{maxG.toFixed(0)}}K ${{D.meta.red_team}}</text>`;
-  }}
-  // Event markers
-  const evs = (D.events || []).filter(matchFilter);
-  for (const ev of evs) {{
-    const x = tToX(ev.t_sec);
-    const col = ev.type === 'baron' ? '#c084fc' : (ev.type === 'dragon' ? '#2dd4bf' : (ev.side === 'blue' ? '#3b82f6' : '#ef4444'));
-    const y = ev.type === 'kill' ? (ev.side === 'blue' ? 24 : 68) : (ev.type === 'tower' ? (ev.side === 'blue' ? 35 : 57) : 46);
-    const r = ev.type === 'baron' || ev.type === 'dragon' ? 5 : 3.2;
-    svg += `<circle cx="${{x}}" cy="${{y}}" r="${{r}}" fill="${{col}}" stroke="#0a0d13" stroke-width="1" onclick="event.stopPropagation();vid.currentTime=${{Math.max(t0, ev.t_sec - 3)}};render()"><title>${{clkFmt(ev.game_clock_sec)}} — ${{ev.label}}</title></circle>`;
-  }}
-  // Live playhead cursor
-  const px = tToX(curT);
-  svg += `<line x1="${{px}}" y1="0" x2="${{px}}" y2="92" stroke="#f5c451" stroke-width="2" />`;
-  tlSvg.innerHTML = svg;
-
-  // Clickable event chips
-  evFeed.innerHTML = evs.map(ev => {{
-    const active = Math.abs(curT - ev.t_sec) <= 4.0 ? 'active' : '';
-    const icon = ev.type === 'dragon' ? '🐉' : (ev.type === 'baron' ? '👾' : (ev.type === 'tower' ? '🗼' : (ev.type === 'grub' ? '🟣' : '⚔️')));
-    return `<button class="ev-chip ${{ev.side}} ${{active}}" data-t="${{Math.max(t0, ev.t_sec - 3)}}"><span class="et">${{clkFmt(ev.game_clock_sec)}}</span><span>${{icon}} ${{ev.label}}</span></button>`;
-  }}).join('');
-  evFeed.querySelectorAll('.ev-chip').forEach(btn => {{
-    btn.addEventListener('click', () => {{ vid.currentTime = Number(btn.dataset.t); render(); }});
-  }});
-}}
-
-tlSvg.addEventListener('click', (e) => {{
-  const rect = tlSvg.getBoundingClientRect();
-  const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-  vid.currentTime = D.meta.window_start_sec + frac * (D.meta.window_end_sec - D.meta.window_start_sec);
-  render();
-}});
-tlFilters.querySelectorAll('.fbtn').forEach(btn => {{
-  btn.addEventListener('click', () => {{
-    activeFilter = btn.dataset.f;
-    tlFilters.querySelectorAll('.fbtn').forEach(b => b.classList.toggle('active', b === btn));
-    render();
-  }});
-}});
-
-function hms(s) {{ s = Math.max(0, Math.round(s)); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sc=s%60; return h+':'+String(m).padStart(2,'0')+':'+String(sc).padStart(2,'0'); }}
-function clkFmt(s) {{ if (s==null) return '--:--'; return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); }}
-
-function findSample(t) {{
-  const arr = D.samples;
-  if (!arr.length) return null;
-  let lo = 0, hi = arr.length - 1;
-  while (lo < hi) {{
-    const mid = (lo + hi + 1) >> 1;
-    if (arr[mid].t <= t + 0.05) lo = mid; else hi = mid - 1;
-  }}
-  return arr[lo];
-}}
-
-function render() {{
-  const t = vid.currentTime || D.meta.window_start_sec;
-  vTime.textContent = 'Video: ' + hms(t) + ' (' + t.toFixed(1) + 's)';
-  const s = findSample(t);
-  if (!s) return;
-  modeBadge.textContent = 'HUD: ' + s.m.toUpperCase();
-  modeBadge.style.color = s.m === 'replay' ? '#f87171' : (s.m === 'teamfight' ? '#f5c451' : '#22c55e');
-
-  const gdStr = s.gd == null ? '' : (s.gd > 0 ? `+${{s.gd}}K Blue` : (s.gd < 0 ? `+${{Math.abs(s.gd)}}K Red` : 'Even'));
-  topHud.innerHTML = `
-    <div class="t-side">
-      <div class="t-tag" style="color:var(--bl)">${{D.meta.blue_team}}</div>
-      <div class="t-stats">Gold ${{s.bg ?? '?'}}K &bull; Towers ${{s.bt ?? '?'}} &bull; Grubs ${{s.bgr ?? '?'}}</div>
-      <div class="t-stats">Dragons: ${{s.bd || 'none'}}</div>
-    </div>
-    <div class="t-mid">
-      <div class="score">${{s.bk ?? '-'}} &ndash; ${{s.rk ?? '-'}}</div>
-      <div class="clk">${{clkFmt(s.clk)}}</div>
-      <div class="t-stats">${{gdStr}}</div>
-    </div>
-    <div class="t-side r">
-      <div class="t-tag" style="color:var(--rd)">${{D.meta.red_team}}</div>
-      <div class="t-stats">Gold ${{s.rg ?? '?'}}K &bull; Towers ${{s.rt ?? '?'}} &bull; Grubs ${{s.rgr ?? '?'}}</div>
-      <div class="t-stats">Dragons: ${{s.rd || 'none'}}</div>
-    </div>`;
-
-  const [ot, oup, otm, dt, dup, dtm] = s.obj || [];
-  objStrip.innerHTML = `
-    <span>Top Pit: <b>${{ot || '—'}}</b> (${{oup ? 'UP' : (otm != null ? clkFmt(otm) : '—')}})</span>
-    <span>Dragon Pit: <b>${{dt || '—'}}</b> (${{dup ? 'UP' : (dtm != null ? clkFmt(dtm) : '—')}})</span>
-    <span>Click a player to inspect minimap distances</span>`;
-
-  let rh = '';
-  for (let i = 0; i < 5; i++) {{
-    const bp = s.p[i], rp = s.p[i + 5];
-    const br = D.meta.roster[i], rr = D.meta.roster[i + 5];
-    const lgd = s.lgd[i];
-    const lgdCol = lgd > 0 ? 'var(--bl)' : (lgd < 0 ? 'var(--rd)' : 'var(--mu)');
-    const lgdTxt = lgd == null ? '—' : (Math.abs(lgd) >= 1000 ? (Math.abs(lgd)/1000).toFixed(1)+'K' : Math.abs(lgd));
-    const cell = (cls, p, r, idx) => `
-      <div class="pbox ${{cls}}" style="cursor:pointer;${{focusIdx===idx?'outline:1px solid var(--gd)':''}}" onclick="focusIdx=${{idx}};render()">
-        <img src="${{D.icons[r.champion_id]||''}}" />
-        <div>
-          <div class="pname"><span>${{r.name}} <span style="color:var(--mu);font-weight:400">Lv${{p.lv??'?'}}</span></span><span style="color:${{p.u?'var(--gd)':'var(--mu)'}}">${{p.u?'ULT UP':'ULT CD'}}</span></div>
-          <div class="bars">
-            <div class="btrack"><div class="bfill xp" style="width:${{Math.round((p.xp??0)*100)}}%"></div></div>
-            <div class="btrack"><div class="bfill hp" style="width:${{Math.round((p.hp??0)*100)}}%"></div></div>
-            <div class="btrack"><div class="bfill mp" style="width:${{Math.round((p.mp??0)*100)}}%"></div></div>
-          </div>
-          <div class="pmeta">CS ${{p.cs??'-'}} &bull; ${{p.kda[0]??'-'}}/${{p.kda[1]??'-'}}/${{p.kda[2]??'-'}} &bull; V${{p.vis??'-'}} &bull; ${{(p.s1||'?')[0]}}/${{(p.s2||'?')[0]}} &bull; d=${{p.ne??'-'}}</div>
-        </div>
-      </div>`;
-    rh += `<div class="lane-row">${{cell('b', bp, br, i)}}<div class="lgd" style="color:${{lgdCol}}">${{lgdTxt}}</div>${{cell('r', rp, rr, i+5)}}</div>`;
-  }}
-  rosterBox.innerHTML = rh;
-
-  const sel = s.sel;
-  if (sel && sel.c) {{
-    const spLbl = ['Q','W','E','R'].map((k, idx) => `${{k}}:${{sel.sp[idx][0]??'?'}}${{sel.sp[idx][1]?' (CD'+(sel.sp[idx][2]??'')+')':''}}`).join(' &bull; ');
-    selBox.innerHTML = `
-      <div style="display:flex;align-items:center;gap:8px">
-        <img src="${{D.icons[sel.c]||''}}" style="width:36px;height:36px;border-radius:5px" />
-        <div><b>${{sel.c}}</b> Lv ${{sel.lv??'?'}}<div style="font-size:11px;color:var(--gr)">HP: ${{sel.hp[0]??'?'}} / ${{sel.hp[1]??'?'}} (${{Math.round((sel.hp[2]??0)*100)}}%)</div><div style="font-size:11px;color:#38bdf8">${{sel.res[0]||'Res'}}: ${{sel.res[1]??'?'}} / ${{sel.res[2]??'?'}}</div></div>
-      </div>
-      <div class="sel-grid">
-        <span>AD: <b>${{sel.st[0]??'?'}}</b></span><span>AP: <b>${{sel.st[1]??'?'}}</b></span>
-        <span>Armor: <b>${{sel.st[2]??'?'}}</b></span><span>MR: <b>${{sel.st[3]??'?'}}</b></span>
-        <span>AS: <b>${{sel.st[4]??'?'}}</b></span><span>MS: <b>${{sel.st[5]??'?'}}</b></span>
-      </div>
-      <div style="margin-top:6px;font-size:11px;color:var(--gd)">${{spLbl}}</div>
-      <div style="margin-top:4px;font-size:11px;color:var(--mu)">Summs: ${{sel.sm[0][0]||'?'}} (${{sel.sm[0][1]?'CD '+(sel.sm[0][2]??''):'UP'}}) &bull; ${{sel.sm[1][0]||'?'}} (${{sel.sm[1][1]?'CD '+(sel.sm[1][2]??''):'UP'}})</div>`;
-  }} else {{
-    selBox.innerHTML = `<div style="color:var(--mu)">Selected Champion: unavailable (${{s.m}})</div>`;
-  }}
-
-  let svg = '';
-  for (const [cid, cpos] of Object.entries(D.camps)) {{
-    const st = s.cp[cid];
-    if (st === 'up' || st === 'respawning') {{
-      const col = st === 'up' ? '#f59e0b' : '#cbd5e1';
-      svg += `<circle cx="${{cpos.x*270}}" cy="${{cpos.y*270}}" r="3.5" fill="${{col}}" opacity="0.9"><title>${{cid}}: ${{st}}</title></circle>`;
-    }}
-  }}
-  for (const [tid, tpos] of Object.entries(D.towers)) {{
-    const [alive, pl] = s.tw[tid] || [false, 0];
-    if (alive) {{
-      const col = tpos.side === 'blue' ? '#60a5fa' : '#f87171';
-      const x = tpos.x*270, y = tpos.y*270;
-      svg += `<rect x="${{x-4}}" y="${{y-4}}" width="8" height="8" rx="1.5" fill="${{col}}" stroke="#000" stroke-width="1"><title>${{tid}} plates=${{pl}}</title></rect>`;
-      if (pl > 0) svg += `<text x="${{x}}" y="${{y+3}}" font-size="7" font-weight="700" text-anchor="middle" fill="#000">${{pl}}</text>`;
-    }}
-  }}
-  const fp = s.p[focusIdx];
-  if (fp && fp.x != null) {{
-    for (let j = 0; j < 10; j++) {{
-      if ((focusIdx < 5) === (j < 5)) continue;
-      const op = s.p[j];
-      if (op && op.x != null) {{
-        const dist = Math.round(Math.hypot((fp.x - op.x)*15000, (fp.y - op.y)*15000));
-        svg += `<line x1="${{fp.x*270}}" y1="${{fp.y*270}}" x2="${{op.x*270}}" y2="${{op.y*270}}" stroke="#f5c451" stroke-width="1" stroke-dasharray="3,2" opacity="0.7" />`;
-        svg += `<text x="${{(fp.x+op.x)*135}}" y="${{(fp.y+op.y)*135}}" font-size="8" fill="#fde047" text-anchor="middle">${{dist}}</text>`;
-      }}
-    }}
-  }}
-  for (let i = 0; i < 10; i++) {{
-    const p = s.p[i], r = D.meta.roster[i];
-    if (p.x == null) continue;
-    const x = p.x*270, y = p.y*270;
-    const col = i < 5 ? '#3b82f6' : '#ef4444';
-    const op = p.mv ? '1' : '0.45';
-    svg += `<g opacity="${{op}}" style="cursor:pointer" onclick="focusIdx=${{i}};render()"><circle cx="${{x}}" cy="${{y}}" r="9" fill="#0b0e14" stroke="${{i===focusIdx?'#f5c451':col}}" stroke-width="2" /><text x="${{x}}" y="${{y+3}}" font-size="7" font-weight="700" text-anchor="middle" fill="#fff">${{r.champion_id.slice(0,3)}}</text></g>`;
-  }}
-  mapSvg.innerHTML = svg;
-
-  const mn = s.mn;
-  minionsTxt.innerHTML = `Minions — Top: B${{mn.top_b[0]}}/R${{mn.top_r[0]}} &bull; Mid: B${{mn.mid_b[0]}}/R${{mn.mid_r[0]}} &bull; Bot: B${{mn.bot_b[0]}}/R${{mn.bot_r[0]}}`;
-  renderTimeline(t);
-}}
-
-document.getElementById('jumpStart').addEventListener('click', () => {{ vid.currentTime = D.meta.window_start_sec; render(); }});
-vid.addEventListener('timeupdate', render);
-vid.addEventListener('seeked', render);
-document.getElementById('fp').addEventListener('change', (e) => {{ const f=e.target.files[0]; if(f){{ vid.src=URL.createObjectURL(f); render(); }} }});
-vid.addEventListener('loadedmetadata', () => {{ if (vid.currentTime < D.meta.window_start_sec) vid.currentTime = D.meta.window_start_sec; render(); }});
-render();
-</script>
-</body>
-</html>
-"""
+    doc = (
+        '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8" />\n<title>__TITLE__</title>\n<style>\n  :root { --bg:#0a0d13; --p1:#121722; --p2:#192131; --bd:#273247; --tx:#edf2f8; --mu:#8ea0ba; --bl:#3b82f6; --rd:#ef4444; --gd:#f5c451; --gr:#22c55e; --pr:#a855f7; }\n  * { box-sizing:border-box; }\n  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--tx); }\n  body.tl-pinned-pad { padding-bottom:320px; }\n  header { display:flex; align-items:center; justify-content:space-between; padding:10px 16px; background:var(--p1); border-bottom:1px solid var(--bd); font-size:13px; }\n  .brand { font-weight:800; color:var(--gd); letter-spacing:.04em; }\n  .badge { padding:3px 8px; border-radius:4px; background:var(--p2); border:1px solid var(--bd); font-size:11px; color:var(--mu); }\n  main { display:grid; grid-template-columns:minmax(0,1.25fr) minmax(440px,1fr); gap:12px; padding:12px; align-items:start; }\n  @media (max-width:1200px) { main { grid-template-columns:1fr; } }\n  .card { background:var(--p1); border:1px solid var(--bd); border-radius:10px; overflow:hidden; margin-bottom:12px; }\n  .hidden { display:none !important; }\n  .vid-wrap { position:relative; background:#000; }\n  video { width:100%; display:block; background:#000; max-height:56vh; }\n  .phase-overlay { position:absolute; top:10px; right:10px; padding:4px 10px; border-radius:999px; font-size:11px; font-weight:700; letter-spacing:.04em; background:rgba(10,13,19,.82); border:1px solid var(--bd); color:var(--tx); pointer-events:none; backdrop-filter:blur(4px); }\n  .phase-overlay.pick { border-color:var(--bl); color:#93c5fd; }\n  .phase-overlay.sep { border-color:var(--gd); background:rgba(245,196,81,.22); color:var(--gd); }\n  .phase-overlay.game { border-color:var(--gr); color:#86efac; }\n  .phase-bar { position:relative; height:10px; background:#0c1018; border-top:1px solid var(--bd); cursor:pointer; overflow:hidden; }\n  .phase-bar .seg { position:absolute; top:0; bottom:0; }\n  .phase-bar .seg.pick { background:rgba(59,130,246,.32); }\n  .phase-bar .seg.sep { background:rgba(245,196,81,.85); border-left:2px solid #fff; border-right:2px solid #fff; }\n  .phase-bar .seg.game { background:rgba(34,197,94,.22); }\n  .phase-bar .head { position:absolute; top:0; bottom:0; width:2px; background:#f5c451; pointer-events:none; }\n  .bar-row { display:flex; justify-content:space-between; align-items:center; padding:8px 12px; border-top:1px solid var(--bd); font-size:12px; color:var(--mu); gap:8px; flex-wrap:wrap; }\n  .spd-row { display:flex; align-items:center; gap:4px; }\n  .sbtn { background:var(--p2); color:var(--mu); border:1px solid var(--bd); padding:2px 7px; border-radius:4px; cursor:pointer; font-size:11px; font-weight:600; font-variant-numeric:tabular-nums; }\n  .sbtn:hover { border-color:var(--gd); color:var(--tx); }\n  .sbtn.active { color:#0a0d13; background:var(--gd); border-color:var(--gd); }\n  .top-hud { display:grid; grid-template-columns:1fr auto 1fr; gap:10px; align-items:center; padding:12px 14px; border-bottom:1px solid var(--bd); }\n  .t-side { display:flex; flex-direction:column; gap:4px; }\n  .t-side.r { align-items:flex-end; text-align:right; }\n  .t-tag { font-size:20px; font-weight:800; }\n  .t-stats { font-size:12px; color:var(--mu); }\n  .t-mid { text-align:center; }\n  .score { font-size:24px; font-weight:800; font-variant-numeric:tabular-nums; }\n  .clk { font-size:13px; color:var(--gd); font-weight:700; font-variant-numeric:tabular-nums; }\n  .obj-strip { display:flex; justify-content:space-between; padding:7px 14px; background:var(--p2); font-size:11px; color:var(--mu); border-bottom:1px solid var(--bd); flex-wrap:wrap; gap:8px; }\n  .roster { padding:10px 12px; display:flex; flex-direction:column; gap:6px; }\n  .lane-row { display:grid; grid-template-columns:1fr 56px 1fr; gap:6px; align-items:center; }\n  .pbox { display:grid; grid-template-columns:34px 1fr; gap:7px; align-items:center; padding:5px 7px; background:var(--p2); border-radius:6px; border:1px solid var(--bd); }\n  .pbox.b { border-left:3px solid var(--bl); }\n  .pbox.r { border-right:3px solid var(--rd); grid-template-columns:1fr 34px; text-align:right; }\n  .pbox.r img { order:2; }\n  .pbox img { width:34px; height:34px; border-radius:5px; }\n  .pname { font-size:11px; font-weight:700; display:flex; justify-content:space-between; gap:4px; }\n  .pbox.r .pname { flex-direction:row-reverse; }\n  .bars { display:flex; flex-direction:column; gap:2px; margin-top:3px; }\n  .btrack { height:4px; background:#0b0f17; border-radius:2px; overflow:hidden; }\n  .bfill { height:100%; }\n  .bfill.xp { background:var(--pr); }\n  .bfill.hp { background:var(--gr); }\n  .bfill.mp { background:#38bdf8; }\n  .pmeta { font-size:10px; color:var(--mu); margin-top:2px; font-variant-numeric:tabular-nums; }\n  .lgd { text-align:center; font-size:11px; font-weight:700; font-variant-numeric:tabular-nums; }\n  .lower-grid { display:grid; grid-template-columns:1fr 276px; gap:12px; padding:12px; border-top:1px solid var(--bd); }\n  @media (max-width:720px) { .lower-grid { grid-template-columns:1fr; } }\n  .sel-box { background:var(--p2); border:1px solid var(--bd); border-radius:8px; padding:10px; font-size:12px; }\n  .sel-grid { display:grid; grid-template-columns:1fr 1fr; gap:4px 10px; margin-top:6px; font-size:11px; color:var(--mu); }\n  .map-wrap { position:relative; width:270px; height:270px; border:1px solid var(--bd); border-radius:6px; overflow:hidden; background:#000; }\n  .map-wrap svg { position:absolute; inset:0; width:100%; height:100%; }\n  .btn { background:var(--p2); color:var(--tx); border:1px solid var(--bd); padding:5px 10px; border-radius:6px; cursor:pointer; font-size:12px; }\n  .btn:hover { border-color:var(--gd); }\n  .draft-head { display:grid; grid-template-columns:1fr auto 1fr; gap:10px; align-items:center; padding:12px 14px; border-bottom:1px solid var(--bd); }\n  .d-side { display:flex; flex-direction:column; gap:2px; }\n  .d-side.r { align-items:flex-end; text-align:right; }\n  .d-coach { font-size:11px; color:var(--mu); }\n  .d-order { font-size:10px; font-weight:700; letter-spacing:.04em; color:var(--gd); }\n  .bans-row { display:grid; grid-template-columns:1fr auto 1fr; gap:8px; align-items:center; padding:10px 14px; background:var(--p2); border-bottom:1px solid var(--bd); }\n  .ban-strip { display:flex; gap:5px; }\n  .ban-strip.r { justify-content:flex-end; }\n  .ban-slot { width:34px; height:34px; border-radius:5px; border:1px solid var(--bd); background:#0c1018; overflow:hidden; position:relative; display:flex; align-items:center; justify-content:center; font-size:9px; color:#475569; }\n  .ban-slot img { width:100%; height:100%; object-fit:cover; filter:grayscale(.75) brightness(.7); }\n  .ban-slot.locked { border-color:var(--rd); }\n  .ban-slot.locked::after { content:\'\'; position:absolute; inset:0; background:linear-gradient(135deg, transparent 46%, rgba(239,68,68,.9) 48%, rgba(239,68,68,.9) 52%, transparent 54%); pointer-events:none; }\n  .d-picks { padding:10px 12px; display:flex; flex-direction:column; gap:6px; }\n  .d-row { display:grid; grid-template-columns:1fr 56px 1fr; gap:6px; align-items:center; }\n  .d-pbox { display:grid; grid-template-columns:38px 1fr; gap:8px; align-items:center; padding:6px 8px; background:var(--p2); border-radius:6px; border:1px solid var(--bd); min-height:52px; }\n  .d-pbox.b { border-left:3px solid var(--bl); }\n  .d-pbox.r { border-right:3px solid var(--rd); grid-template-columns:1fr 38px; text-align:right; }\n  .d-pbox.r .d-ico { order:2; }\n  .d-ico { width:38px; height:38px; border-radius:5px; border:1px solid var(--bd); background:#0c1018; overflow:hidden; display:flex; align-items:center; justify-content:center; font-size:10px; color:#475569; }\n  .d-ico img { width:100%; height:100%; object-fit:cover; }\n  .d-name { font-size:12px; font-weight:700; }\n  .d-sub { font-size:11px; color:var(--mu); margin-top:1px; }\n  .d-role { text-align:center; font-size:10px; font-weight:700; letter-spacing:.04em; color:var(--mu); text-transform:uppercase; }\n  .d-note { padding:8px 14px 12px; font-size:11px; color:var(--mu); border-top:1px solid var(--bd); display:flex; justify-content:space-between; align-items:center; }\n  .tl-card { margin:0 12px 12px; }\n  .tl-card.pinned { position:fixed; left:0; right:0; bottom:0; margin:0; z-index:900; border-radius:10px 10px 0 0; border-left:none; border-right:none; border-bottom:none; box-shadow:0 -10px 32px rgba(0,0,0,.65); background:rgba(18,23,34,.97); backdrop-filter:blur(8px); }\n  .tl-card.pinned .tl-canvas { height:172px; }\n  .tl-card.pinned .ev-feed { max-height:76px; }\n  .tl-card.is-hidden { display:none !important; }\n  .tl-show-tab { position:fixed; left:50%; bottom:0; transform:translateX(-50%); z-index:910; background:rgba(18,23,34,.96); color:var(--gd); border:1px solid var(--bd); border-bottom:none; border-radius:10px 10px 0 0; padding:6px 16px; font-size:11.5px; font-weight:700; letter-spacing:.04em; cursor:pointer; box-shadow:0 -4px 18px rgba(0,0,0,.5); backdrop-filter:blur(6px); display:none; }\n  .tl-show-tab:hover { border-color:var(--gd); background:#1d2536; }\n  .tl-show-tab.show { display:block; }\n  .tl-head { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:9px 14px; border-bottom:1px solid var(--bd); flex-wrap:wrap; }\n  .tl-filters { display:flex; gap:5px; flex-wrap:wrap; }\n  .fbtn { background:var(--p2); color:var(--mu); border:1px solid var(--bd); padding:3px 9px; border-radius:999px; font-size:11px; cursor:pointer; font-weight:600; }\n  .fbtn.active { color:#fff; border-color:var(--gd); background:#252d40; }\n  .tl-svg-wrap { padding:10px 14px 6px; position:relative; }\n  .tl-canvas { position:relative; width:100%; height:240px; cursor:pointer; background:#0c1018; border-radius:6px; border:1px solid var(--bd); overflow:hidden; }\n  .tl-svg { position:absolute; inset:0; width:100%; height:100%; display:block; pointer-events:none; }\n  .tl-layer { position:absolute; inset:0; pointer-events:none; }\n  .tl-sep-band { position:absolute; top:0; bottom:0; background:repeating-linear-gradient(-45deg, rgba(245,196,81,.10), rgba(245,196,81,.10) 4px, rgba(245,196,81,.04) 4px, rgba(245,196,81,.04) 8px); border-left:1px solid rgba(245,196,81,.85); border-right:1px solid rgba(245,196,81,.85); pointer-events:none; z-index:2; }\n  .tl-lbl { position:absolute; font-size:10px; font-weight:700; letter-spacing:.04em; white-space:nowrap; pointer-events:none; text-shadow:0 1px 2px #000; }\n  .tl-lbl.pick-title { top:8px; transform:translateX(-50%); color:#93c5fd; opacity:.9; }\n  .tl-lbl.lane { left:6px; font-size:8.5px; color:#64748b; }\n  .tl-lbl.sep { top:7px; transform:translateX(-50%); color:#0a0d13; background:#f5c451; padding:2px 8px; border-radius:999px; font-size:8.5px; font-weight:800; letter-spacing:.05em; pointer-events:auto; cursor:pointer; z-index:7; text-shadow:none; box-shadow:0 2px 8px rgba(0,0,0,.55); border:1px solid rgba(10,13,19,.35); }\n  .tl-lbl.gd { font-size:9.5px; }\n  .tl-mk { position:absolute; transform:translate(-50%,-50%); pointer-events:auto; cursor:pointer; display:flex; align-items:center; justify-content:center; z-index:3; transition:transform .1s ease; }\n  .tl-mk:hover { transform:translate(-50%,-50%) scale(1.35); z-index:6; }\n  .tl-mk.ban { width:13px; height:13px; border-radius:50%; background:#0f172a; border:1.8px solid #60a5fa; color:#60a5fa; font-size:8px; font-weight:900; line-height:1; }\n  .tl-mk.ban.red { border-color:#f87171; color:#f87171; }\n  .tl-mk.pick { width:11px; height:11px; border-radius:2.5px; background:#3b82f6; border:1.5px solid #0a0d13; box-shadow:0 0 0 1px rgba(147,197,253,.45); }\n  .tl-mk.pick.red { background:#ef4444; box-shadow:0 0 0 1px rgba(252,165,165,.45); }\n  .tl-mk.swap { width:15px; height:15px; border-radius:4px; background:#a855f7; border:1.5px solid #fde047; color:#fff; font-size:9px; font-weight:900; line-height:1; box-shadow:0 0 6px rgba(168,85,247,.55); }\n  .tl-mk.spade { width:16px; height:16px; filter:drop-shadow(0 1px 2px rgba(0,0,0,.95)); }\n  .tl-mk.spade svg { width:15px; height:15px; display:block; }\n  .tl-mk.spade.blue { color:#3b82f6; }\n  .tl-mk.spade.blue svg { transform:scaleX(-1); }\n  .tl-mk.spade.red { color:#ef4444; }\n  .tl-mk.obj { width:18px; height:18px; border-radius:4px; background:rgba(15,23,42,.88); border:1.2px solid #334155; }\n  .tl-mk.obj.blue { border-color:#3b82f6; color:#60a5fa; }\n  .tl-mk.obj.red { border-color:#ef4444; color:#f87171; }\n  .tl-mk.obj.neutral { border-color:#a855f7; color:#c084fc; }\n  .tl-mk.obj svg { width:13px; height:13px; display:block; }\n  .tl-mk .cnt { position:absolute; top:-6px; right:-7px; min-width:13px; height:13px; padding:0 3px; border-radius:999px; background:#0a0d13; border:1px solid #f5c451; color:#f5c451; font-size:8.5px; font-weight:800; line-height:11px; text-align:center; pointer-events:none; }\n  .tl-playhead { position:absolute; top:0; bottom:0; width:2px; background:#f5c451; transform:translateX(-1px); pointer-events:none; z-index:5; box-shadow:0 0 6px rgba(245,196,81,.65); }\n  .tl-sub-wrap { padding:0 14px 6px; }\n  .tl-sub { position:relative; width:100%; height:18px; background:#0c1018; border:1px solid var(--bd); border-radius:4px; overflow:hidden; cursor:pointer; }\n  .tl-sub-lbl { position:absolute; left:6px; top:50%; transform:translateY(-50%); font-size:8px; font-weight:700; letter-spacing:.05em; color:#64748b; pointer-events:none; z-index:4; text-transform:uppercase; }\n  .tl-sub-seg { position:absolute; top:0; bottom:0; z-index:2; }\n  .tl-sub-seg.pick { background:rgba(59,130,246,.22); pointer-events:none; z-index:1; }\n  .tl-sub-seg.sep { background:rgba(245,196,81,.35); border-left:1px solid rgba(245,196,81,.8); border-right:1px solid rgba(245,196,81,.8); pointer-events:none; z-index:2; }\n  .tl-sub-seg.tf { background:rgba(245,196,81,.68); }\n  .tl-sub-seg.tf:hover { background:rgba(245,196,81,.92); }\n  .tl-sub-seg.rp { background:rgba(148,163,184,.58); }\n  .tl-sub-seg.rp:hover { background:rgba(148,163,184,.88); }\n  .tl-sub-head { position:absolute; top:0; bottom:0; width:2px; background:#f5c451; transform:translateX(-1px); pointer-events:none; z-index:5; }\n  .tl-legend { display:flex; align-items:center; gap:12px; padding:2px 14px 8px; font-size:10.5px; color:var(--mu); flex-wrap:wrap; }\n  .tl-leg-it { display:inline-flex; align-items:center; gap:5px; }\n  .tl-leg-sw { display:inline-flex; align-items:center; justify-content:center; width:12px; height:12px; font-size:8px; font-weight:900; }\n  .tl-leg-sw.ban { border-radius:50%; background:#0f172a; border:1.8px solid #94a3b8; color:#cbd5e1; }\n  .tl-leg-sw.pick { width:10px; height:10px; border-radius:2px; background:#60a5fa; }\n  .tl-leg-sw.swap { border-radius:3px; background:#a855f7; border:1px solid #fde047; color:#fff; }\n  .tl-leg-sw.sep { width:10px; height:10px; border-radius:2px; background:#f5c451; }\n  .tl-leg-sw.spade { color:#60a5fa; }\n  .tl-leg-sw.spade svg { width:13px; height:13px; display:block; }\n  .tl-leg-sw.obj-ico { color:#cbd5e1; }\n  .tl-leg-sw.obj-ico svg { width:12px; height:12px; display:block; }\n  .tl-leg-sw.tf { width:12px; height:8px; border-radius:2px; background:rgba(245,196,81,.75); }\n  .tl-leg-sw.rp { width:12px; height:8px; border-radius:2px; background:rgba(148,163,184,.65); }\n  .tl-tip { position:fixed; z-index:9999; pointer-events:none; background:rgba(15,23,42,.96); border:1px solid #334155; border-radius:8px; padding:7px 10px; box-shadow:0 10px 28px rgba(0,0,0,.55); backdrop-filter:blur(6px); max-width:520px; font-size:11px; color:#edf2f8; display:none; }\n  .tl-tip.show { display:block; }\n  .tl-tip-hdr { font-size:9.5px; font-weight:800; letter-spacing:.05em; text-transform:uppercase; color:#f5c451; margin-bottom:4px; }\n  .tl-tip-row { display:flex; align-items:center; gap:7px; padding:2px 0; white-space:nowrap; }\n  .tl-tip-row + .tl-tip-row { border-top:1px solid rgba(51,65,85,.55); margin-top:2px; padding-top:4px; }\n  .tl-tip-kill { display:flex; flex-direction:column; gap:3px; padding:3px 0; }\n  .tl-tip-kill + .tl-tip-kill { border-top:1px solid rgba(51,65,85,.55); margin-top:3px; padding-top:5px; }\n  .tl-tip-krow { display:flex; align-items:center; gap:6px; white-space:nowrap; }\n  .tl-tip-swords { color:#f5c451; font-size:12px; font-weight:900; }\n  .tl-tip-fb { font-size:8.5px; font-weight:800; padding:1px 5px; border-radius:999px; background:rgba(245,196,81,.2); border:1px solid #f5c451; color:#fde047; letter-spacing:.04em; }\n  .tl-tip-asst { display:flex; align-items:center; gap:5px; padding-left:34px; font-size:10px; color:#94a3b8; flex-wrap:wrap; }\n  .tl-tip-aico { width:16px; height:16px; border-radius:3px; border:1px solid #475569; object-fit:cover; vertical-align:middle; }\n  .tl-tip-dot { width:8px; height:8px; border-radius:50%; flex-shrink:0; }\n  .tl-tip-t { color:#94a3b8; font-variant-numeric:tabular-nums; font-size:10px; }\n  .tl-tip-lbl { font-weight:600; }\n  .tl-tip-tag { font-size:9px; font-weight:800; padding:1px 4px; border-radius:3px; background:#1e293b; color:#cbd5e1; text-transform:uppercase; }\n  .tl-tip-ico { position:relative; width:24px; height:24px; border-radius:4px; overflow:hidden; flex-shrink:0; border:1px solid #475569; background:#0c1018; }\n  .tl-tip-ico img { width:100%; height:100%; object-fit:cover; display:block; }\n  .tl-tip-ico.pick { border-color:#60a5fa; }\n  .tl-tip-ico.pick.red { border-color:#f87171; }\n  .tl-tip-ico.ban { border-color:#ef4444; }\n  .tl-tip-ico.ban img { filter:grayscale(.85) brightness(.65); }\n  .tl-tip-ico.ban::before, .tl-tip-ico.ban::after { content:\'\'; position:absolute; left:50%; top:50%; width:130%; height:2px; background:rgba(239,68,68,.95); transform-origin:center; pointer-events:none; box-shadow:0 0 2px #000; }\n  .tl-tip-ico.ban::before { transform:translate(-50%,-50%) rotate(45deg); }\n  .tl-tip-ico.ban::after { transform:translate(-50%,-50%) rotate(-45deg); }\n  .tl-tip-swap { display:inline-flex; align-items:center; gap:3px; flex-shrink:0; }\n  .tl-tip-arr { color:#c084fc; font-size:12px; font-weight:900; line-height:1; }\n  .ev-feed { display:flex; gap:6px; flex-wrap:wrap; padding:8px 14px 12px; max-height:140px; overflow-y:auto; }\n  .ev-chip { display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:999px; background:var(--p2); border:1px solid var(--bd); color:var(--tx); font-size:11px; cursor:pointer; }\n  .ev-chip:hover { border-color:var(--gd); }\n  .ev-chip.blue { border-left:3px solid var(--bl); }\n  .ev-chip.red { border-left:3px solid var(--rd); }\n  .ev-chip.neutral { border-left:3px solid var(--pr); }\n  .ev-chip.active { background:#26324a; border-color:var(--gd); }\n  .ev-chip .et { color:var(--mu); font-variant-numeric:tabular-nums; font-size:10px; }\n</style>\n</head>\n<body>\n<header>\n  <div class="brand">WORLDS 2026 IN-GAME TELEMETRY POC &bull; GAME __GAME__ (__BLUE__ vs __RED__)</div>\n  <div style="display:flex;gap:8px;align-items:center">\n    <span class="badge">__FPS__fps Full 4-Zone HUD &bull; __ROWS__ samples</span>\n    <button class="btn" id="jumpStart">Jump to Game Start</button>\n    <label class="btn">Load MP4 <input id="fp" type="file" accept="video/*" hidden /></label>\n  </div>\n</header>\n<main>\n  <div>\n    <div class="card">\n      <div class="vid-wrap">\n        <video id="vid" controls preload="metadata" src="__VIDEO__"></video>\n        <div id="phaseOverlay" class="phase-overlay pick">PICK PHASE</div>\n      </div>\n      <div id="phaseBar" class="phase-bar" title="Click to seek"></div>\n      <div class="bar-row">\n        <span id="vTime">Video: 0:00:00</span>\n        <div class="spd-row" id="spdRow" title="Playback speed">\n          <button class="sbtn" data-r="0.25">0.25x</button>\n          <button class="sbtn" data-r="0.5">0.5x</button>\n          <button class="sbtn active" data-r="1">1x</button>\n          <button class="sbtn" data-r="2">2x</button>\n          <button class="sbtn" data-r="4">4x</button>\n          <button class="sbtn" data-r="8">8x</button>\n        </div>\n        <div style="display:flex;gap:6px;align-items:center">\n          <span id="phaseBadge" class="badge">PHASE: PICK</span>\n          <span id="modeBadge" class="badge">MODE: —</span>\n        </div>\n      </div>\n    </div>\n    <div class="card hidden" id="gameLowerCard">\n      <div class="lower-grid">\n        <div class="sel-box" id="selBox">Selected Champion: —</div>\n        <div>\n          <div class="map-wrap">\n            <img id="mapBg" style="width:270px;height:270px;opacity:.62;display:block" />\n            <svg id="mapSvg" viewBox="0 0 270 270"></svg>\n          </div>\n          <div id="minionsTxt" style="font-size:10px;color:var(--mu);margin-top:6px"></div>\n        </div>\n      </div>\n    </div>\n  </div>\n  <div class="card" id="draftCard">\n    <div class="draft-head" id="draftHead"></div>\n    <div class="bans-row" id="draftBans"></div>\n    <div class="d-picks" id="draftPicks"></div>\n    <div class="d-note" id="draftNote"></div>\n  </div>\n  <div class="card hidden" id="gameHudCard">\n    <div class="top-hud" id="topHud"></div>\n    <div class="obj-strip" id="objStrip"></div>\n    <div class="roster" id="rosterBox"></div>\n  </div>\n</main>\n<div class="card tl-card">\n  <div class="tl-head">\n    <span style="font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--gd)">INTERACTIVE GAME TIMELINE &bull; GOLD / KILLS / OBJECTIVES (click bar or event to seek)</span>\n    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">\n      <div class="tl-filters" id="tlFilters">\n        <button class="fbtn active" data-f="all">All</button>\n        <button class="fbtn" data-f="kill">Kills</button>\n        <button class="fbtn" data-f="tower">Towers</button>\n        <button class="fbtn" data-f="dragon">Drakes</button>\n        <button class="fbtn" data-f="baron">Baron / Grubs</button>\n      </div>\n      <button class="btn" id="pinTlBtn" title="Pin timeline as a persistent bar at the bottom of the screen">Unpin ⤒</button>\n      <button class="btn" id="hideTlBtn" title="Hide the timeline bar">Hide ▾</button>\n    </div>\n  </div>\n  <div class="tl-svg-wrap">\n    <div id="tlCanvas" class="tl-canvas">\n      <svg id="tlSvg" class="tl-svg" viewBox="0 0 1000 240" preserveAspectRatio="none"></svg>\n      <div id="tlLayer" class="tl-layer"></div>\n    </div>\n  </div>\n  <div class="tl-sub-wrap">\n    <div id="tlSub" class="tl-sub" title="Broadcast HUD mode timeline — click to seek">\n      <span class="tl-sub-lbl">HUD MODES</span>\n    </div>\n  </div>\n  <div class="tl-legend">\n    <span class="tl-leg-it"><span class="tl-leg-sw ban">✕</span>Ban</span>\n    <span class="tl-leg-it"><span class="tl-leg-sw pick"></span>Pick</span>\n    <span class="tl-leg-it"><span class="tl-leg-sw swap">⇄</span>Swap</span>\n    <span class="tl-leg-it"><span class="tl-leg-sw sep"></span>Pick End / Game Start</span>\n    <span class="tl-leg-it"><span class="tl-leg-sw spade"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M21 3l-2.5.5-9.8 9.8-2.2-2.2-1.4 1.4 1.8 1.8L3 18.2 5.8 21l3.9-3.9 1.8 1.8 1.4-1.4-2.2-2.2 9.8-9.8L21 3z"/></svg></span>Kill</span>\n    <span class="tl-leg-it"><span class="tl-leg-sw obj-ico"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c-1.5 2-3.5 3.5-6 4 1 2 2.2 3.5 4 4.5-3 .3-5.5 1.8-7 4.5 2.5-.5 4.5-.2 6.2.8-.6 1.7-.7 3.7 0 6.2 1.2-1.8 2.2-3 2.8-3.6.6.6 1.6 1.8 2.8 3.6.7-2.5.6-4.5 0-6.2 1.7-1 3.7-1.3 6.2-.8-1.5-2.7-4-4.2-7-4.5 1.8-1 3-2.5 4-4.5-2.5-.5-4.5-2-6-4z"/></svg></span>Dragon</span>\n    <span class="tl-leg-it"><span class="tl-leg-sw obj-ico"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 19l2-7L3 8l4-1 2-4 3 3 3-3 2 4 4 1-4 4 2 7-4-2-3 2-3-2-4 2zm4-8a1.2 1.2 0 100 2.4A1.2 1.2 0 009 11zm6 0a1.2 1.2 0 100 2.4 1.2 1.2 0 000-2.4z"/></svg></span>Baron</span>\n    <span class="tl-leg-it"><span class="tl-leg-sw obj-ico"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 3h3v3h2V3h4v3h2V3h3v6l-2 2v8l2 2H5l2-2v-8L5 9V3zm5 12h4v4h-4v-4z"/></svg></span>Tower</span>\n    <span class="tl-leg-it"><span class="tl-leg-sw tf"></span>Teamfight HUD</span>\n    <span class="tl-leg-it"><span class="tl-leg-sw rp"></span>Replay</span>\n    <span style="margin-left:auto;font-size:10px;color:#64748b">Hover any marker or gold curve for details &bull; Click to jump</span>\n  </div>\n  <div class="ev-feed" id="evFeed"></div>\n</div>\n<button id="showTlTab" class="tl-show-tab" title="Show interactive timeline bar">▲ Show Timeline</button>\n<div id="tlTip" class="tl-tip"></div>\n<script>\nconst D = __PAYLOAD__;\nconst vid = document.getElementById(\'vid\');\nconst mapBg = document.getElementById(\'mapBg\');\nconst mapSvg = document.getElementById(\'mapSvg\');\nconst topHud = document.getElementById(\'topHud\');\nconst objStrip = document.getElementById(\'objStrip\');\nconst rosterBox = document.getElementById(\'rosterBox\');\nconst selBox = document.getElementById(\'selBox\');\nconst minionsTxt = document.getElementById(\'minionsTxt\');\nconst vTime = document.getElementById(\'vTime\');\nconst phaseOverlay = document.getElementById(\'phaseOverlay\');\nconst phaseBar = document.getElementById(\'phaseBar\');\nconst phaseBadge = document.getElementById(\'phaseBadge\');\nconst modeBadge = document.getElementById(\'modeBadge\');\nconst tlCanvas = document.getElementById(\'tlCanvas\');\nconst tlSvg = document.getElementById(\'tlSvg\');\nconst tlLayer = document.getElementById(\'tlLayer\');\nconst tlSub = document.getElementById(\'tlSub\');\nconst evFeed = document.getElementById(\'evFeed\');\nconst tlFilters = document.getElementById(\'tlFilters\');\nconst tlTip = document.getElementById(\'tlTip\');\nconst draftCard = document.getElementById(\'draftCard\');\nconst draftHead = document.getElementById(\'draftHead\');\nconst draftBans = document.getElementById(\'draftBans\');\nconst draftPicks = document.getElementById(\'draftPicks\');\nconst draftNote = document.getElementById(\'draftNote\');\nconst gameHudCard = document.getElementById(\'gameHudCard\');\nconst gameLowerCard = document.getElementById(\'gameLowerCard\');\nmapBg.src = D.map_bg || \'\';\n\nconst HAS_DRAFT = Boolean(D.draft);\nconst PICK_END_SEC = D.pick_end_sec != null ? D.pick_end_sec : Math.max(0, D.meta.window_start_sec - 40);\nconst GAME_START_SEC = D.meta.window_start_sec;\nconst VID_END_SEC = Math.max(D.meta.window_end_sec, D.vid_end_sec || D.meta.window_end_sec);\n\nlet focusIdx = 0;\nlet activeFilter = \'all\';\nlet tlGroups = [];\n\nconst _champIdByName = {};\nfor (const [cid, cname] of Object.entries(D.champ_names || {})) {\n  _champIdByName[cname.toLowerCase()] = cid;\n  _champIdByName[cid.toLowerCase()] = cid;\n}\nfunction champName(cid) {\n  if (!cid) return \'Pending...\';\n  return (D.champ_names && D.champ_names[cid]) || cid;\n}\nfunction champIcon(idOrName) {\n  if (!idOrName) return \'\';\n  if (D.icons && D.icons[idOrName]) return D.icons[idOrName];\n  const cid = _champIdByName[String(idOrName).toLowerCase()];\n  return (cid && D.icons && D.icons[cid]) || \'\';\n}\n\nfunction tToX(t) {\n  return Math.max(0, Math.min(1000, (t / Math.max(1, VID_END_SEC)) * 1000));\n}\nfunction hms(s) { s = Math.max(0, Math.round(s)); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sc=s%60; return h+\':\'+String(m).padStart(2,\'0\')+\':\'+String(sc).padStart(2,\'0\'); }\nfunction clkFmt(s) { if (s==null) return \'--:--\'; return String(Math.floor(s/60)).padStart(2,\'0\')+\':\'+String(s%60).padStart(2,\'0\'); }\n\nfunction phaseState(t) {\n  if (t < PICK_END_SEC) return { cls: \'pick\', label: \'PICK PHASE\' };\n  if (t < GAME_START_SEC) return { cls: \'sep\', label: \'PICK END / GAME START\' };\n  return { cls: \'game\', label: \'IN-GAME\' };\n}\n\nfunction renderPhaseBar(curT) {\n  const total = Math.max(1, vid.duration || VID_END_SEC);\n  const pEnd = (PICK_END_SEC / total) * 100;\n  const gStart = (GAME_START_SEC / total) * 100;\n  const cur = Math.max(0, Math.min(100, (curT / total) * 100));\n  phaseBar.innerHTML =\n    `<div class="seg pick" style="left:0;width:${pEnd.toFixed(2)}%" title="Pick Phase"></div>` +\n    `<div class="seg sep" style="left:${pEnd.toFixed(2)}%;width:${Math.max(0.8, gStart - pEnd).toFixed(2)}%" title="Pick End → Game Start"></div>` +\n    `<div class="seg game" style="left:${gStart.toFixed(2)}%;width:${Math.max(0, 100 - gStart).toFixed(2)}%" title="In-Game"></div>` +\n    `<div class="head" style="left:${cur.toFixed(2)}%"></div>`;\n}\n\nfunction matchFilter(ev) {\n  if (activeFilter === \'all\') return true;\n  if (activeFilter === \'baron\') return ev.type === \'baron\' || ev.type === \'grub\';\n  return ev.type === activeFilter;\n}\n\nfunction showTlTip(e, groupIdx) {\n  const g = tlGroups[groupIdx];\n  if (!g || !g.items.length) return;\n  const hdr = g.items.length > 1 ? `${g.title} (${g.items.length} events)` : g.title;\n  const rows = g.items.map(it => {\n    if (it.evType === \'kill\' && it.kill_feed_verified) {\n      const kSrc = champIcon(it.killer_champ);\n      const vSrc = champIcon(it.victim_champ);\n      const oppSide = it.side === \'blue\' ? \'red\' : \'blue\';\n      const kIco = kSrc ? `<span class="tl-tip-ico pick ${it.side || \'\'}"><img src="${kSrc}" alt="" /></span>` : \'\';\n      const vIco = vSrc ? `<span class="tl-tip-ico pick ${oppSide}"><img src="${vSrc}" alt="" /></span>` : \'\';\n      const fbBadge = it.first_blood ? `<span class="tl-tip-fb">FIRST BLOOD</span>` : \'\';\n      let asstHtml = \'\';\n      if (it.assists && it.assists.length) {\n        const aItems = it.assists.map(a => {\n          const aSrc = champIcon(a.champion_id);\n          const aIco = aSrc ? `<img class="tl-tip-aico" src="${aSrc}" alt="" />` : \'\';\n          return `<span style="display:inline-flex;align-items:center;gap:3px">${aIco}<span>${a.player}</span></span>`;\n        }).join(\'\');\n        asstHtml = `<div class="tl-tip-asst"><span>Assists:</span>${aItems}</div>`;\n      }\n      return `<div class="tl-tip-kill"><div class="tl-tip-krow"><span class="tl-tip-t">${it.time}</span>${kIco}<span><b>${it.killer}</b> <span style="color:#94a3b8">(${it.killer_name || it.killer_champ})</span></span><span class="tl-tip-swords">⚔</span>${vIco}<span><b>${it.victim}</b> <span style="color:#94a3b8">(${it.victim_name || it.victim_champ})</span></span>${fbBadge}</div>${asstHtml}</div>`;\n    }\n    const tagHtml = it.tag ? `<span class="tl-tip-tag">${it.tag}</span>` : \'\';\n    let vis = `<span class="tl-tip-dot" style="background:${it.color}"></span>`;\n    if (it.kind === \'ban\' && it.cid) {\n      const src = champIcon(it.cid);\n      if (src) vis = `<span class="tl-tip-ico ban"><img src="${src}" alt="" /></span>`;\n    } else if (it.kind === \'pick\' && it.cid) {\n      const src = champIcon(it.cid);\n      if (src) vis = `<span class="tl-tip-ico pick ${it.side || \'\'}"><img src="${src}" alt="" /></span>`;\n    } else if (it.kind === \'swap\' && it.cid) {\n      const fromSrc = champIcon(it.fromCid);\n      const toSrc = champIcon(it.cid);\n      if (fromSrc && toSrc) {\n        vis = `<span class="tl-tip-swap"><span class="tl-tip-ico pick ${it.side || \'\'}"><img src="${fromSrc}" alt="" /></span><span class="tl-tip-arr">⇄</span><span class="tl-tip-ico pick ${it.side || \'\'}"><img src="${toSrc}" alt="" /></span></span>`;\n      } else if (toSrc) {\n        vis = `<span class="tl-tip-swap"><span class="tl-tip-arr">⇄</span><span class="tl-tip-ico pick ${it.side || \'\'}"><img src="${toSrc}" alt="" /></span></span>`;\n      }\n    }\n    return `<div class="tl-tip-row">${vis}<span class="tl-tip-t">${it.time}</span>${tagHtml}<span class="tl-tip-lbl">${it.label}</span></div>`;\n  }).join(\'\');\n  tlTip.innerHTML = `<div class="tl-tip-hdr">${hdr}</div>${rows}`;\n  tlTip.classList.add(\'show\');\n  moveTlTip(e);\n}\nfunction moveTlTip(e) {\n  if (!tlTip.classList.contains(\'show\')) return;\n  const rect = tlTip.getBoundingClientRect();\n  let x = e.clientX + 14;\n  let y = e.clientY - rect.height - 14;\n  if (x + rect.width > window.innerWidth - 10) x = e.clientX - rect.width - 14;\n  if (x < 10) x = 10;\n  if (y < 10) y = e.clientY + 16;\n  tlTip.style.left = x + \'px\';\n  tlTip.style.top = y + \'px\';\n}\nfunction hideTlTip() { tlTip.classList.remove(\'show\'); }\n\nfunction clusterMarkers(items, pctGap) {\n  if (!items.length) return [];\n  const sorted = items.slice().sort((a, b) => a.pct - b.pct);\n  const groups = [];\n  for (const it of sorted) {\n    const last = groups[groups.length - 1];\n    if (last && (it.pct - last.maxPct) <= pctGap) {\n      last.items.push(it);\n      last.maxPct = Math.max(last.maxPct, it.pct);\n      last.pct = last.items.reduce((s, x) => s + x.pct, 0) / last.items.length;\n    } else {\n      groups.push({ pct: it.pct, maxPct: it.pct, items: [it] });\n    }\n  }\n  return groups;\n}\n\nfunction findDraftSnap(t) {\n  const arr = (D.draft && D.draft.timeline) || [];\n  if (!arr.length) return null;\n  let lo = 0, hi = arr.length - 1;\n  while (lo < hi) {\n    const mid = (lo + hi + 1) >> 1;\n    if (arr[mid].t_sec <= t + 0.05) lo = mid; else hi = mid - 1;\n  }\n  return arr[lo];\n}\n\nfunction renderDraft(t) {\n  const dr = D.draft;\n  if (!dr) {\n    draftHead.innerHTML = `<div class="d-side"><div class="t-tag" style="color:var(--bl)">${D.meta.blue_team}</div></div><div class="t-mid"><div class="clk" style="color:#93c5fd">PICK PHASE</div></div><div class="d-side r"><div class="t-tag" style="color:var(--rd)">${D.meta.red_team}</div></div>`;\n    draftBans.innerHTML = \'\';\n    draftPicks.innerHTML = \'\';\n    draftNote.innerHTML = `<span>No draft_feed.json found next to this video. Auto-switches to Game Mode at ${hms(GAME_START_SEC)}.</span><span style="color:var(--gd);font-weight:700">${hms(t)}</span>`;\n    return;\n  }\n  const snap = findDraftSnap(t);\n  const bs = dr.blue_side, rs = dr.red_side;\n  const inSep = t >= PICK_END_SEC;\n  const phaseTxt = inSep ? \'DRAFT COMPLETE\' : ((snap && snap.phase) ? snap.phase.toUpperCase() + \' PHASE\' : \'PICK PHASE\');\n  draftHead.innerHTML = `\n    <div class="d-side">\n      <div class="t-tag" style="color:var(--bl)">${bs.team}</div>\n      <div class="d-coach">Coach: ${bs.coach || \'—\'}</div>\n      <div class="d-order">${bs.pick_order || \'\'}</div>\n    </div>\n    <div class="t-mid">\n      <div class="score">${dr.series_score.blue} &ndash; ${dr.series_score.red}</div>\n      <div class="clk" style="color:${inSep ? \'#f5c451\' : \'#93c5fd\'}">${phaseTxt}</div>\n      <div class="t-stats">${dr.bo_format} &bull; Patch ${dr.patch}</div>\n    </div>\n    <div class="d-side r">\n      <div class="t-tag" style="color:var(--rd)">${rs.team}</div>\n      <div class="d-coach">Coach: ${rs.coach || \'—\'}</div>\n      <div class="d-order">${rs.pick_order || \'\'}</div>\n    </div>`;\n  const renderBans = (sideObj, snapArr) => sideObj.bans.map((b, i) => {\n    const snapCid = (!inSep && snapArr) ? snapArr[i] : null;\n    const cid = snapCid || (t >= b.locked_at_sec ? b.champion_id : null);\n    const title = cid ? `${champName(cid)} (banned ${hms(b.locked_at_sec)})` : `Ban ${b.slot}`;\n    return `<div class="ban-slot ${cid ? \'locked\' : \'\'}" title="${title}">${cid ? `<img src="${champIcon(cid)}" alt="${champName(cid)}" />` : b.slot}</div>`;\n  }).join(\'\');\n  draftBans.innerHTML = `<div class="ban-strip">${renderBans(bs, snap && snap.blue_bans)}</div><div class="d-role" style="color:var(--rd)">BANS</div><div class="ban-strip r">${renderBans(rs, snap && snap.red_bans)}</div>`;\n  let ph = \'\';\n  const roleNames = [\'TOP\', \'JGL\', \'MID\', \'BOT\', \'SUP\'];\n  for (let i = 0; i < 5; i++) {\n    const bp = bs.players[i], rp = rs.players[i];\n    const bCid = inSep ? bp.champion_id : (snap && snap.blue_picks ? snap.blue_picks[i] : null);\n    const rCid = inSep ? rp.champion_id : (snap && snap.red_picks ? snap.red_picks[i] : null);\n    const pcell = (side, p, cid) => `\n      <div class="d-pbox ${side}">\n        <div class="d-ico">${cid ? `<img src="${champIcon(cid)}" alt="${champName(cid)}" />` : \'?\'}</div>\n        <div>\n          <div class="d-name">${p.name}</div>\n          <div class="d-sub" style="color:${cid ? \'var(--tx)\' : \'var(--mu)\'}">${cid ? champName(cid) : \'Selecting...\'}</div>\n        </div>\n      </div>`;\n    ph += `<div class="d-row">${pcell(\'b\', bp, bCid)}<div class="d-role">${roleNames[i]}</div>${pcell(\'r\', rp, rCid)}</div>`;\n  }\n  draftPicks.innerHTML = ph;\n  draftNote.innerHTML = `<span>${inSep ? `Transitioning to Game ${D.meta.game} — switching to In-Game HUD at ${hms(GAME_START_SEC)}` : `Live Pick Phase View — auto-switches to Game Mode at ${hms(GAME_START_SEC)}`}</span><span style="color:var(--gd);font-weight:700">${hms(t)}</span>`;\n}\n\nconst OBJ_SVGS = {\n  dragon: \'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c-1.5 2-3.5 3.5-6 4 1 2 2.2 3.5 4 4.5-3 .3-5.5 1.8-7 4.5 2.5-.5 4.5-.2 6.2.8-.6 1.7-.7 3.7 0 6.2 1.2-1.8 2.2-3 2.8-3.6.6.6 1.6 1.8 2.8 3.6.7-2.5.6-4.5 0-6.2 1.7-1 3.7-1.3 6.2-.8-1.5-2.7-4-4.2-7-4.5 1.8-1 3-2.5 4-4.5-2.5-.5-4.5-2-6-4z"/></svg>\',\n  baron: \'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 19l2-7L3 8l4-1 2-4 3 3 3-3 2 4 4 1-4 4 2 7-4-2-3 2-3-2-4 2zm4-8a1.2 1.2 0 100 2.4A1.2 1.2 0 009 11zm6 0a1.2 1.2 0 100 2.4 1.2 1.2 0 000-2.4z"/></svg>\',\n  tower: \'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 3h3v3h2V3h4v3h2V3h3v6l-2 2v8l2 2H5l2-2v-8L5 9V3zm5 12h4v4h-4v-4z"/></svg>\',\n  grub: \'<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="6"/><circle cx="10" cy="10.5" r="1.3" fill="#0c1018"/><circle cx="14" cy="10.5" r="1.3" fill="#0c1018"/></svg>\',\n};\n\nfunction renderTimeline(curT) {\n  const H = 240;\n  const GOLD_TOP = 0, GOLD_BOT = 120, GOLD_MID = 60;\n  const KILL_BOT = 180;\n  const pxEnd = tToX(PICK_END_SEC);\n  const gxStart = tToX(GAME_START_SEC);\n  const pxEndPct = pxEnd / 10;\n  const gxStartPct = gxStart / 10;\n  const tToPct = (t) => Math.max(0.8, Math.min(99.2, tToX(t) / 10));\n\n  let svg = \'\';\n  let ov = \'\';\n  tlGroups = [];\n\n  svg += `<rect x="0" y="0" width="${pxEnd}" height="${H}" fill="#3b82f6" opacity="0.11" />`;\n  svg += `<line x1="0" y1="60" x2="${pxEnd}" y2="60" stroke="#334155" stroke-width="1" stroke-dasharray="3,4" opacity="0.55" />`;\n  svg += `<line x1="0" y1="120" x2="${pxEnd}" y2="120" stroke="#334155" stroke-width="1" stroke-dasharray="3,4" opacity="0.55" />`;\n  svg += `<line x1="0" y1="180" x2="${pxEnd}" y2="180" stroke="#334155" stroke-width="1" stroke-dasharray="3,4" opacity="0.55" />`;\n\n  svg += `<line x1="${gxStart}" y1="${GOLD_MID}" x2="1000" y2="${GOLD_MID}" stroke="#273247" stroke-width="1" stroke-dasharray="2,3" opacity="0.85" />`;\n  svg += `<line x1="${gxStart}" y1="${GOLD_BOT}" x2="1000" y2="${GOLD_BOT}" stroke="#273247" stroke-width="1.2" />`;\n  svg += `<line x1="${gxStart}" y1="${KILL_BOT}" x2="1000" y2="${KILL_BOT}" stroke="#273247" stroke-width="1.2" />`;\n\n  ov += `<div class="tl-sep-band" style="left:${pxEndPct.toFixed(2)}%;width:${Math.max(0.25, gxStartPct - pxEndPct).toFixed(2)}%"></div>`;\n  ov += `<div class="tl-lbl pick-title" style="left:${(pxEndPct / 2).toFixed(2)}%">PICK PHASE</div>`;\n  ov += `<div class="tl-lbl lane" style="top:26.7%">SWAPS</div>`;\n  ov += `<div class="tl-lbl lane" style="top:51.7%">PICKS</div>`;\n  ov += `<div class="tl-lbl lane" style="top:76.7%">BANS</div>`;\n  ov += `<div class="tl-lbl lane" style="left:${(gxStartPct + 0.5).toFixed(2)}%;top:6px;color:#94a3b8">GOLD</div>`;\n  ov += `<div class="tl-lbl lane" style="left:${(gxStartPct + 0.5).toFixed(2)}%;top:52%;color:#94a3b8">KILLS</div>`;\n  ov += `<div class="tl-lbl lane" style="left:${(gxStartPct + 0.5).toFixed(2)}%;top:77%;color:#94a3b8">OBJECTIVES</div>`;\n\n  const sepIdx = tlGroups.push({\n    title: \'Phase Separator\',\n    items: [\n      { time: hms(PICK_END_SEC), tag: \'End\', label: \'Pick Phase Ends\', color: \'#93c5fd\' },\n      { time: hms(GAME_START_SEC), tag: \'Start\', label: `Game ${D.meta.game} Begins`, color: \'#22c55e\' },\n    ],\n  }) - 1;\n  ov += `<div class="tl-lbl sep" style="left:${(((pxEndPct + gxStartPct) / 2)).toFixed(2)}%" onclick="event.stopPropagation();vid.currentTime=${PICK_END_SEC};render()" onmouseenter="showTlTip(event,${sepIdx})" onmousemove="moveTlTip(event)" onmouseleave="hideTlTip()">PICK → GAME</div>`;\n\n  // 1) GOLD SUB-TIMELINE (50% height): Blue above zero, Red below zero (uses reconciled gold curve directly!)\n  const rawGd = D.gd_curve || [];\n  const gd = rawGd.filter(p => p && p[1] != null && Math.abs(p[1]) <= 30);\n  if (gd.length > 1) {\n    const maxG = Math.max(2, ...gd.map(p => Math.abs(p[1])));\n    const midFrac = (GOLD_MID / H) * 100;\n    svg += `<defs>\n      <linearGradient id="gdLineGrad" x1="0" y1="0" x2="0" y2="${H}" gradientUnits="userSpaceOnUse">\n        <stop offset="0%" stop-color="#3b82f6" />\n        <stop offset="${midFrac.toFixed(2)}%" stop-color="#3b82f6" />\n        <stop offset="${(midFrac + 0.01).toFixed(2)}%" stop-color="#ef4444" />\n        <stop offset="100%" stop-color="#ef4444" />\n      </linearGradient>\n      <linearGradient id="gdFillGrad" x1="0" y1="0" x2="0" y2="${H}" gradientUnits="userSpaceOnUse">\n        <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.30" />\n        <stop offset="${midFrac.toFixed(2)}%" stop-color="#3b82f6" stop-opacity="0.06" />\n        <stop offset="${(midFrac + 0.01).toFixed(2)}%" stop-color="#ef4444" stop-opacity="0.06" />\n        <stop offset="100%" stop-color="#ef4444" stop-opacity="0.30" />\n      </linearGradient>\n    </defs>`;\n    const coords = gd.map(p => [tToX(p[0]), GOLD_MID - (p[1] / maxG) * 48]);\n    const pts = coords.map(c => `${c[0].toFixed(1)},${c[1].toFixed(1)}`).join(\' \');\n    const areaPts = `${coords[0][0].toFixed(1)},${GOLD_MID} ${pts} ${coords[coords.length - 1][0].toFixed(1)},${GOLD_MID}`;\n    svg += `<polygon points="${areaPts}" fill="url(#gdFillGrad)" />`;\n    svg += `<polyline fill="none" stroke="url(#gdLineGrad)" stroke-width="2" points="${pts}" opacity="0.96" />`;\n    ov += `<div class="tl-lbl gd" style="left:${(gxStartPct + 3.4).toFixed(2)}%;top:6px;color:#60a5fa">+${maxG.toFixed(0)}K ${D.meta.blue_team}</div>`;\n    ov += `<div class="tl-lbl gd" style="left:${(gxStartPct + 3.4).toFixed(2)}%;top:42%;color:#f87171">+${maxG.toFixed(0)}K ${D.meta.red_team}</div>`;\n  }\n\n  const pushGroup = (title, g, cls, yPx, innerHtml, styleExtra = \'\') => {\n    const idx = tlGroups.push({ title, items: g.items }) - 1;\n    const seekT = g.items[0].t;\n    const badge = g.items.length > 1 ? `<span class="cnt">${g.items.length}</span>` : \'\';\n    ov += `<div class="tl-mk ${cls}" style="left:${g.pct.toFixed(2)}%;top:${((yPx / H) * 100).toFixed(2)}%;${styleExtra}" onclick="event.stopPropagation();vid.currentTime=${seekT};render()" onmouseenter="showTlTip(event,${idx})" onmousemove="moveTlTip(event)" onmouseleave="hideTlTip()">${innerHtml}${badge}</div>`;\n  };\n\n  // Pick Phase markers (clustered per lane)\n  const draftEvs = (D.draft && D.draft.events) || [];\n  const laneBuckets = { ban_b: [], ban_r: [], pick_b: [], pick_r: [], swap: [] };\n  for (const dev of draftEvs) {\n    const pct = tToPct(dev.t_sec);\n    const side = dev.side === \'red\' ? \'red\' : \'blue\';\n    const team = side === \'blue\' ? D.meta.blue_team : D.meta.red_team;\n    const col = side === \'blue\' ? \'#60a5fa\' : \'#f87171\';\n    if (dev.type === \'ban_locked\') {\n      laneBuckets[side === \'blue\' ? \'ban_b\' : \'ban_r\'].push({ pct, t: dev.t_sec, time: dev.t_hms, tag: team, label: `Ban: ${dev.champion_name || champName(dev.champion_id)}`, color: col, kind: \'ban\', side, cid: dev.champion_id });\n    } else if (dev.type === \'pick_locked\') {\n      laneBuckets[side === \'blue\' ? \'pick_b\' : \'pick_r\'].push({ pct, t: dev.t_sec, time: dev.t_hms, tag: team, label: `Pick: ${dev.champion_name || champName(dev.champion_id)}`, color: col, kind: \'pick\', side, cid: dev.champion_id });\n    } else if (dev.type === \'champion_swapped\') {\n      const fromLbl = dev.from_champion || \'\';\n      const toLbl = dev.champion_name || champName(dev.champion_id);\n      const who = dev.player ? `${dev.player}: ` : \'\';\n      laneBuckets.swap.push({ pct, t: dev.t_sec, time: dev.t_hms, tag: team, label: fromLbl ? `${who}${fromLbl} → ${toLbl}` : `${who}${toLbl}`, color: \'#c084fc\', kind: \'swap\', side, fromCid: fromLbl, cid: dev.champion_id });\n    }\n  }\n  for (const g of clusterMarkers(laneBuckets.ban_b, 1.1)) pushGroup(\'Ban\', g, \'ban blue\', 200, \'✕\');\n  for (const g of clusterMarkers(laneBuckets.ban_r, 1.1)) pushGroup(\'Ban\', g, \'ban red\', 220, \'✕\');\n  for (const g of clusterMarkers(laneBuckets.pick_b, 1.1)) pushGroup(\'Pick\', g, \'pick blue\', 140, \'\');\n  for (const g of clusterMarkers(laneBuckets.pick_r, 1.1)) pushGroup(\'Pick\', g, \'pick red\', 160, \'\');\n  for (const g of clusterMarkers(laneBuckets.swap, 1.8)) pushGroup(\'Swap\', g, \'swap\', 90, \'⇄\');\n\n  // 2) KILLS (blue top-left, red top-right) & 3) OBJECTIVES (per-team clustered: blue top, neutral mid, red bottom)\n  const evs = (D.events || []).filter(matchFilter);\n  const killB = [], killR = [];\n  const objBuckets = {\n    dragon_blue: [], dragon_red: [], dragon_neutral: [],\n    baron_blue: [], baron_red: [], baron_neutral: [],\n    grub_blue: [], grub_red: [], grub_neutral: [],\n    tower_blue: [], tower_red: [], tower_neutral: [],\n  };\n  for (const ev of evs) {\n    const pct = tToPct(ev.t_sec);\n    const side = ev.side === \'blue\' ? \'blue\' : (ev.side === \'red\' ? \'red\' : \'neutral\');\n    const col = side === \'blue\' ? \'#3b82f6\' : (side === \'red\' ? \'#ef4444\' : \'#a855f7\');\n    const rec = { pct, t: Math.max(0, ev.t_sec - 3), time: clkFmt(ev.game_clock_sec), tag: ev.type.toUpperCase(), label: ev.label, color: col, side, evType: ev.type, killer: ev.killer, killer_champ: ev.killer_champ, killer_name: ev.killer_name, victim: ev.victim, victim_champ: ev.victim_champ, victim_name: ev.victim_name, assists: ev.assists || [], first_blood: Boolean(ev.first_blood), kill_feed_verified: Boolean(ev.kill_feed_verified) };\n    if (ev.type === \'kill\') (side === \'blue\' ? killB : killR).push(rec);\n    else if (objBuckets[`${ev.type}_${side}`]) objBuckets[`${ev.type}_${side}`].push(rec);\n  }\n  const KILL_SVG = \'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M21 3l-2.5.5-9.8 9.8-2.2-2.2-1.4 1.4 1.8 1.8L3 18.2 5.8 21l3.9-3.9 1.8 1.8 1.4-1.4-2.2-2.2 9.8-9.8L21 3z"/></svg>\';\n  for (const g of clusterMarkers(killB, 1.4)) pushGroup(\'Kill\', g, \'spade blue\', 142, KILL_SVG);\n  for (const g of clusterMarkers(killR, 1.4)) pushGroup(\'Kill\', g, \'spade red\', 164, KILL_SVG);\n  const objY = { blue: 200, neutral: 211, red: 222 };\n  const objMeta = [[\'dragon\', \'Dragon\', OBJ_SVGS.dragon, 1.6], [\'baron\', \'Baron\', OBJ_SVGS.baron, 1.6], [\'grub\', \'Voidgrub\', OBJ_SVGS.grub, 1.6], [\'tower\', \'Tower\', OBJ_SVGS.tower, 1.5]];\n  for (const [key, title, svgIco, gap] of objMeta) {\n    for (const side of [\'blue\', \'neutral\', \'red\']) {\n      for (const g of clusterMarkers(objBuckets[`${key}_${side}`], gap)) pushGroup(title, g, `obj ${side}`, objY[side], svgIco);\n    }\n  }\n\n  ov += `<div class="tl-playhead" style="left:${tToPct(curT).toFixed(2)}%"></div>`;\n\n  // HUD MODES sub-timeline (merged adjacent intervals)\n  const mergeIv = (arr, gap = 2.0) => {\n    if (!arr || !arr.length) return [];\n    const s = arr.slice().sort((x, y) => x[0] - y[0]);\n    const out = [[s[0][0], s[0][1]]];\n    for (let i = 1; i < s.length; i++) {\n      const last = out[out.length - 1];\n      if (s[i][0] <= last[1] + gap) last[1] = Math.max(last[1], s[i][1]);\n      else out.push([s[i][0], s[i][1]]);\n    }\n    return out;\n  };\n  let sub = \'<span class="tl-sub-lbl">HUD MODES</span>\';\n  sub += `<div class="tl-sub-seg pick" style="left:0;width:${pxEndPct.toFixed(2)}%"></div>`;\n  sub += `<div class="tl-sub-seg sep" style="left:${pxEndPct.toFixed(2)}%;width:${Math.max(0.25, gxStartPct - pxEndPct).toFixed(2)}%"></div>`;\n  for (const [a, b] of mergeIv(D.tf_intervals, 2.0)) {\n    const l = tToX(a) / 10, w = Math.max(0.22, (tToX(b) - tToX(a)) / 10);\n    const idx = tlGroups.push({ title: \'HUD Mode\', items: [{ time: `${hms(a)} → ${hms(b)}`, tag: \'TF\', label: `Teamfight HUD (${Math.round(b - a)}s)`, color: \'#f5c451\' }] }) - 1;\n    sub += `<div class="tl-sub-seg tf" style="left:${l.toFixed(2)}%;width:${w.toFixed(2)}%" onclick="event.stopPropagation();vid.currentTime=${a};render()" onmouseenter="showTlTip(event,${idx})" onmousemove="moveTlTip(event)" onmouseleave="hideTlTip()"></div>`;\n  }\n  for (const [a, b] of mergeIv(D.meta.replay_intervals_sec, 2.0)) {\n    const l = tToX(a) / 10, w = Math.max(0.22, (tToX(b) - tToX(a)) / 10);\n    const idx = tlGroups.push({ title: \'HUD Mode\', items: [{ time: `${hms(a)} → ${hms(b)}`, tag: \'RP\', label: `Replay (${Math.round(b - a)}s)`, color: \'#94a3b8\' }] }) - 1;\n    sub += `<div class="tl-sub-seg rp" style="left:${l.toFixed(2)}%;width:${w.toFixed(2)}%" onclick="event.stopPropagation();vid.currentTime=${a};render()" onmouseenter="showTlTip(event,${idx})" onmousemove="moveTlTip(event)" onmouseleave="hideTlTip()"></div>`;\n  }\n  sub += `<div class="tl-sub-head" style="left:${tToPct(curT).toFixed(2)}%"></div>`;\n\n  tlSvg.innerHTML = svg;\n  tlLayer.innerHTML = ov;\n  tlSub.innerHTML = sub;\n\n  const sepChip = `<button class="ev-chip neutral ${curT >= PICK_END_SEC && curT < GAME_START_SEC ? \'active\' : \'\'}" data-t="${PICK_END_SEC}" style="border-left-color:var(--gd)"><span class="et">${hms(PICK_END_SEC)} → ${hms(GAME_START_SEC)}</span><span>⚡ Pick End / Game Start</span></button>`;\n  if (curT < GAME_START_SEC && D.draft && D.draft.events) {\n    evFeed.innerHTML = sepChip + D.draft.events.map(ev => {\n      const active = Math.abs(curT - ev.t_sec) <= 3.0 ? \'active\' : \'\';\n      const side = ev.side || \'neutral\';\n      const icon = ev.type === \'ban_locked\' ? \'🚫\' : (ev.type === \'pick_locked\' ? \'✅\' : (ev.type === \'champion_swapped\' ? \'🔄\' : \'🏁\'));\n      const lbl = ev.type === \'draft_complete\' ? \'Draft Complete\'\n        : ev.type === \'ban_locked\' ? `${side === \'blue\' ? D.meta.blue_team : D.meta.red_team} Ban: ${ev.champion_name || champName(ev.champion_id)}`\n        : ev.type === \'pick_locked\' ? `${side === \'blue\' ? D.meta.blue_team : D.meta.red_team} Pick: ${ev.champion_name || champName(ev.champion_id)}`\n        : `${side === \'blue\' ? D.meta.blue_team : D.meta.red_team} Swap`;\n      return `<button class="ev-chip ${side} ${active}" data-t="${ev.t_sec}"><span class="et">${ev.t_hms}</span><span>${icon} ${lbl}</span></button>`;\n    }).join(\'\');\n  } else {\n    evFeed.innerHTML = sepChip + evs.map(ev => {\n      const active = Math.abs(curT - ev.t_sec) <= 4.0 ? \'active\' : \'\';\n      const icon = ev.type === \'dragon\' ? \'🐉\' : (ev.type === \'baron\' ? \'👾\' : (ev.type === \'tower\' ? \'🗼\' : (ev.type === \'grub\' ? \'🟣\' : (ev.first_blood ? \'🩸\' : \'⚔️\'))));\n      let chipLbl = ev.label;\n      let chipTitle = ev.label;\n      if (ev.type === \'kill\' && ev.kill_feed_verified) {\n        chipLbl = `${ev.killer} → ${ev.victim}`;\n        const aNames = (ev.assists || []).map(a => a.player).join(\', \');\n        chipTitle = `${ev.killer} (${ev.killer_name || ev.killer_champ}) killed ${ev.victim} (${ev.victim_name || ev.victim_champ})${aNames ? \' | Assists: \' + aNames : \'\'}${ev.first_blood ? \' [FIRST BLOOD]\' : \'\'}`;\n      }\n      return `<button class="ev-chip ${ev.side} ${active}" data-t="${Math.max(0, ev.t_sec - 3)}" title="${chipTitle.replace(/"/g, \'&quot;\')}"><span class="et">${clkFmt(ev.game_clock_sec)}</span><span>${icon} ${chipLbl}</span></button>`;\n    }).join(\'\');\n  }\n  evFeed.querySelectorAll(\'.ev-chip\').forEach(btn => {\n    btn.addEventListener(\'click\', () => { vid.currentTime = Number(btn.dataset.t); render(); });\n  });\n}\n\nphaseBar.addEventListener(\'click\', (e) => {\n  const rect = phaseBar.getBoundingClientRect();\n  const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));\n  vid.currentTime = frac * (vid.duration || VID_END_SEC);\n  render();\n});\ntlCanvas.addEventListener(\'click\', (e) => {\n  const rect = tlCanvas.getBoundingClientRect();\n  const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));\n  vid.currentTime = frac * VID_END_SEC;\n  render();\n});\ntlCanvas.addEventListener(\'mousemove\', (e) => {\n  if (e.target && e.target.closest && e.target.closest(\'.tl-mk, .tl-lbl.sep\')) return;\n  const rect = tlCanvas.getBoundingClientRect();\n  const relY = e.clientY - rect.top;\n  const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));\n  const t = frac * VID_END_SEC;\n  if (relY < 0 || relY > rect.height * 0.5 || t < GAME_START_SEC) { hideTlTip(); return; }\n  const gdArr = (D.gd_curve || []).filter(p => p && p[1] != null && Math.abs(p[1]) <= 30);\n  if (!gdArr.length) return;\n  let best = gdArr[0], bestDist = Math.abs(gdArr[0][0] - t);\n  for (let i = 1; i < gdArr.length; i++) {\n    const dist = Math.abs(gdArr[i][0] - t);\n    if (dist < bestDist) { bestDist = dist; best = gdArr[i]; }\n  }\n  const s = findSample(best[0]);\n  const gVal = best[1];\n  const clk = (s && s.clk != null) ? clkFmt(s.clk) : hms(best[0]);\n  const col = gVal > 0 ? \'#3b82f6\' : (gVal < 0 ? \'#ef4444\' : \'#94a3b8\');\n  const team = gVal > 0 ? D.meta.blue_team : (gVal < 0 ? D.meta.red_team : \'EVEN\');\n  const gdTxt = gVal === 0 ? \'Even (0.0K)\' : `+${Math.abs(gVal).toFixed(1)}K ${team}`;\n  tlTip.innerHTML = `<div class="tl-tip-hdr">Gold Difference</div><div class="tl-tip-row"><span class="tl-tip-dot" style="background:${col}"></span><span class="tl-tip-t">${clk}</span><span class="tl-tip-tag">${team}</span><span class="tl-tip-lbl" style="color:${col}">${gdTxt}</span></div>`;\n  tlTip.classList.add(\'show\');\n  moveTlTip(e);\n});\ntlCanvas.addEventListener(\'mouseleave\', hideTlTip);\ntlSub.addEventListener(\'click\', (e) => {\n  const rect = tlSub.getBoundingClientRect();\n  const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));\n  vid.currentTime = frac * VID_END_SEC;\n  render();\n});\ntlFilters.querySelectorAll(\'.fbtn\').forEach(btn => {\n  btn.addEventListener(\'click\', () => {\n    activeFilter = btn.dataset.f;\n    tlFilters.querySelectorAll(\'.fbtn\').forEach(b => b.classList.toggle(\'active\', b === btn));\n    render();\n  });\n});\n\nfunction findSample(t) {\n  const arr = D.samples;\n  if (!arr.length) return null;\n  let lo = 0, hi = arr.length - 1;\n  while (lo < hi) {\n    const mid = (lo + hi + 1) >> 1;\n    if (arr[mid].t <= t + 0.05) lo = mid; else hi = mid - 1;\n  }\n  return arr[lo];\n}\n\nfunction render() {\n  const t = Number.isFinite(vid.currentTime) ? vid.currentTime : 0;\n  const ps = phaseState(t);\n  vTime.textContent = \'Video: \' + hms(t) + \' (\' + t.toFixed(1) + \'s)\';\n  phaseOverlay.className = \'phase-overlay \' + ps.cls;\n  phaseOverlay.textContent = ps.label;\n  phaseBadge.textContent = \'PHASE: \' + ps.label;\n  phaseBadge.style.color = ps.cls === \'sep\' ? \'#f5c451\' : (ps.cls === \'pick\' ? \'#93c5fd\' : \'#86efac\');\n  renderPhaseBar(t);\n\n  const isDraftView = t < GAME_START_SEC;\n  draftCard.classList.toggle(\'hidden\', !isDraftView);\n  gameHudCard.classList.toggle(\'hidden\', isDraftView);\n  gameLowerCard.classList.toggle(\'hidden\', isDraftView);\n  if (isDraftView) {\n    modeBadge.textContent = t < PICK_END_SEC ? \'VIEW: PICK PHASE\' : \'VIEW: TRANSITION\';\n    modeBadge.style.color = t < PICK_END_SEC ? \'#93c5fd\' : \'#f5c451\';\n    renderDraft(t);\n    renderTimeline(t);\n    return;\n  }\n\n  const s = findSample(t);\n  if (!s) return;\n  modeBadge.textContent = \'HUD: \' + s.m.toUpperCase();\n  modeBadge.style.color = s.m === \'replay\' ? \'#f87171\' : (s.m === \'teamfight\' ? \'#f5c451\' : \'#22c55e\');\n\n  const gdStr = s.gd == null ? \'\' : (s.gd > 0 ? `+${s.gd}K Blue` : (s.gd < 0 ? `+${Math.abs(s.gd)}K Red` : \'Even\'));\n  topHud.innerHTML = `\n    <div class="t-side">\n      <div class="t-tag" style="color:var(--bl)">${D.meta.blue_team}</div>\n      <div class="t-stats">Gold ${s.bg ?? \'?\'}K &bull; Towers ${s.bt ?? \'?\'} &bull; Grubs ${s.bgr ?? \'?\'}</div>\n      <div class="t-stats">Dragons: ${s.bd || \'none\'}</div>\n    </div>\n    <div class="t-mid">\n      <div class="score">${s.bk ?? \'-\'} &ndash; ${s.rk ?? \'-\'}</div>\n      <div class="clk">${clkFmt(s.clk)}</div>\n      <div class="t-stats">${gdStr}</div>\n    </div>\n    <div class="t-side r">\n      <div class="t-tag" style="color:var(--rd)">${D.meta.red_team}</div>\n      <div class="t-stats">Gold ${s.rg ?? \'?\'}K &bull; Towers ${s.rt ?? \'?\'} &bull; Grubs ${s.rgr ?? \'?\'}</div>\n      <div class="t-stats">Dragons: ${s.rd || \'none\'}</div>\n    </div>`;\n\n  const [ot, oup, otm, dt, dup, dtm] = s.obj || [];\n  objStrip.innerHTML = `\n    <span>Top Pit: <b>${ot || \'—\'}</b> (${oup ? \'UP\' : (otm != null ? clkFmt(otm) : \'—\')})</span>\n    <span>Dragon Pit: <b>${dt || \'—\'}</b> (${dup ? \'UP\' : (dtm != null ? clkFmt(dtm) : \'—\')})</span>\n    <span>Click a player to inspect minimap distances</span>`;\n\n  let rh = \'\';\n  for (let i = 0; i < 5; i++) {\n    const bp = s.p[i], rp = s.p[i + 5];\n    const br = D.meta.roster[i], rr = D.meta.roster[i + 5];\n    const lgd = s.lgd[i];\n    const lgdCol = lgd > 0 ? \'var(--bl)\' : (lgd < 0 ? \'var(--rd)\' : \'var(--mu)\');\n    const lgdTxt = lgd == null ? \'—\' : (Math.abs(lgd) >= 1000 ? (Math.abs(lgd)/1000).toFixed(1)+\'K\' : Math.abs(lgd));\n    const cell = (cls, p, r, idx) => `\n      <div class="pbox ${cls}" style="cursor:pointer;${focusIdx===idx?\'outline:1px solid var(--gd)\':\'\'}" onclick="focusIdx=${idx};render()">\n        <img src="${D.icons[r.champion_id]||\'\'}" />\n        <div>\n          <div class="pname"><span>${r.name} <span style="color:var(--mu);font-weight:400">Lv${p.lv??\'?\'}</span></span><span style="color:${p.u?\'var(--gd)\':\'var(--mu)\'}">${p.u?\'ULT UP\':\'ULT CD\'}</span></div>\n          <div class="bars">\n            <div class="btrack"><div class="bfill xp" style="width:${Math.round((p.xp??0)*100)}%"></div></div>\n            <div class="btrack"><div class="bfill hp" style="width:${Math.round((p.hp??0)*100)}%"></div></div>\n            <div class="btrack"><div class="bfill mp" style="width:${Math.round((p.mp??0)*100)}%"></div></div>\n          </div>\n          <div class="pmeta">CS ${p.cs??\'-\'} &bull; ${p.kda[0]??\'-\'}/${p.kda[1]??\'-\'}/${p.kda[2]??\'-\'} &bull; V${p.vis??\'-\'} &bull; ${(p.s1||\'?\')[0]}/${(p.s2||\'?\')[0]} &bull; d=${p.ne??\'-\'}</div>\n        </div>\n      </div>`;\n    rh += `<div class="lane-row">${cell(\'b\', bp, br, i)}<div class="lgd" style="color:${lgdCol}">${lgdTxt}</div>${cell(\'r\', rp, rr, i+5)}</div>`;\n  }\n  rosterBox.innerHTML = rh;\n\n  const sel = s.sel;\n  if (sel && sel.c) {\n    const spLbl = [\'Q\',\'W\',\'E\',\'R\'].map((k, idx) => `${k}:${sel.sp[idx][0]??\'?\'}${sel.sp[idx][1]?\' (CD\'+(sel.sp[idx][2]??\'\')+\')\':\'\'}`).join(\' &bull; \');\n    selBox.innerHTML = `\n      <div style="display:flex;align-items:center;gap:8px">\n        <img src="${D.icons[sel.c]||\'\'}" style="width:36px;height:36px;border-radius:5px" />\n        <div><b>${sel.c}</b> Lv ${sel.lv??\'?\'}<div style="font-size:11px;color:var(--gr)">HP: ${sel.hp[0]??\'?\'} / ${sel.hp[1]??\'?\'} (${Math.round((sel.hp[2]??0)*100)}%)</div><div style="font-size:11px;color:#38bdf8">${sel.res[0]||\'Res\'}: ${sel.res[1]??\'?\'} / ${sel.res[2]??\'?\'}</div></div>\n      </div>\n      <div class="sel-grid">\n        <span>AD: <b>${sel.st[0]??\'?\'}</b></span><span>AP: <b>${sel.st[1]??\'?\'}</b></span>\n        <span>Armor: <b>${sel.st[2]??\'?\'}</b></span><span>MR: <b>${sel.st[3]??\'?\'}</b></span>\n        <span>AS: <b>${sel.st[4]??\'?\'}</b></span><span>MS: <b>${sel.st[5]??\'?\'}</b></span>\n      </div>\n      <div style="margin-top:6px;font-size:11px;color:var(--gd)">${spLbl}</div>\n      <div style="margin-top:4px;font-size:11px;color:var(--mu)">Summs: ${sel.sm[0][0]||\'?\'} (${sel.sm[0][1]?\'CD \'+(sel.sm[0][2]??\'\'):\'UP\'}) &bull; ${sel.sm[1][0]||\'?\'} (${sel.sm[1][1]?\'CD \'+(sel.sm[1][2]??\'\'):\'UP\'})</div>`;\n  } else {\n    selBox.innerHTML = `<div style="color:var(--mu)">Selected Champion: unavailable (${s.m})</div>`;\n  }\n\n  let svg = \'\';\n  for (const [cid, cpos] of Object.entries(D.camps)) {\n    const st = s.cp[cid];\n    if (st === \'up\' || st === \'respawning\') {\n      const col = st === \'up\' ? \'#f59e0b\' : \'#cbd5e1\';\n      svg += `<circle cx="${cpos.x*270}" cy="${cpos.y*270}" r="3.5" fill="${col}" opacity="0.9"><title>${cid}: ${st}</title></circle>`;\n    }\n  }\n  for (const [tid, tpos] of Object.entries(D.towers)) {\n    const [alive, pl] = s.tw[tid] || [false, 0];\n    if (alive) {\n      const col = tpos.side === \'blue\' ? \'#60a5fa\' : \'#f87171\';\n      const x = tpos.x*270, y = tpos.y*270;\n      svg += `<rect x="${x-4}" y="${y-4}" width="8" height="8" rx="1.5" fill="${col}" stroke="#000" stroke-width="1"><title>${tid} plates=${pl}</title></rect>`;\n      if (pl > 0) svg += `<text x="${x}" y="${y+3}" font-size="7" font-weight="700" text-anchor="middle" fill="#000">${pl}</text>`;\n    }\n  }\n  const fp = s.p[focusIdx];\n  if (fp && fp.x != null) {\n    for (let j = 0; j < 10; j++) {\n      if ((focusIdx < 5) === (j < 5)) continue;\n      const op = s.p[j];\n      if (op && op.x != null) {\n        const dist = Math.round(Math.hypot((fp.x - op.x)*15000, (fp.y - op.y)*15000));\n        svg += `<line x1="${fp.x*270}" y1="${fp.y*270}" x2="${op.x*270}" y2="${op.y*270}" stroke="#f5c451" stroke-width="1" stroke-dasharray="3,2" opacity="0.7" />`;\n        svg += `<text x="${(fp.x+op.x)*135}" y="${(fp.y+op.y)*135}" font-size="8" fill="#fde047" text-anchor="middle">${dist}</text>`;\n      }\n    }\n  }\n  for (let i = 0; i < 10; i++) {\n    const p = s.p[i], r = D.meta.roster[i];\n    if (p.x == null) continue;\n    const x = p.x*270, y = p.y*270;\n    const col = i < 5 ? \'#3b82f6\' : \'#ef4444\';\n    const op = p.mv ? \'1\' : \'0.45\';\n    svg += `<g opacity="${op}" style="cursor:pointer" onclick="focusIdx=${i};render()"><circle cx="${x}" cy="${y}" r="9" fill="#0b0e14" stroke="${i===focusIdx?\'#f5c451\':col}" stroke-width="2" /><text x="${x}" y="${y+3}" font-size="7" font-weight="700" text-anchor="middle" fill="#fff">${r.champion_id.slice(0,3)}</text></g>`;\n  }\n  mapSvg.innerHTML = svg;\n\n  const mn = s.mn;\n  minionsTxt.innerHTML = `Minions — Top: B${mn.top_b[0]}/R${mn.top_r[0]} &bull; Mid: B${mn.mid_b[0]}/R${mn.mid_r[0]} &bull; Bot: B${mn.bot_b[0]}/R${mn.bot_r[0]}`;\n  renderTimeline(t);\n}\n\nconst spdRow = document.getElementById(\'spdRow\');\nfunction syncSpeedBtns() {\n  const r = vid.playbackRate;\n  spdRow.querySelectorAll(\'.sbtn\').forEach(b => b.classList.toggle(\'active\', Math.abs(Number(b.dataset.r) - r) < 0.001));\n}\nspdRow.querySelectorAll(\'.sbtn\').forEach(b => {\n  b.addEventListener(\'click\', () => { vid.playbackRate = Number(b.dataset.r); syncSpeedBtns(); });\n});\nvid.addEventListener(\'ratechange\', syncSpeedBtns);\ndocument.getElementById(\'jumpStart\').addEventListener(\'click\', () => { vid.currentTime = D.meta.window_start_sec; render(); });\nvid.addEventListener(\'timeupdate\', render);\nvid.addEventListener(\'seeked\', render);\ndocument.getElementById(\'fp\').addEventListener(\'change\', (e) => { const f=e.target.files[0]; if(f){ vid.src=URL.createObjectURL(f); render(); } });\n\nconst pinTlBtn = document.getElementById(\'pinTlBtn\');\nconst hideTlBtn = document.getElementById(\'hideTlBtn\');\nconst showTlTab = document.getElementById(\'showTlTab\');\nconst tlCard = document.querySelector(\'.tl-card\');\nlet tlPinned = true;\nlet tlHidden = false;\nfunction applyTlDockState() {\n  tlCard.classList.toggle(\'pinned\', tlPinned && !tlHidden);\n  tlCard.classList.toggle(\'is-hidden\', tlHidden);\n  document.body.classList.toggle(\'tl-pinned-pad\', tlPinned && !tlHidden);\n  showTlTab.classList.toggle(\'show\', tlHidden);\n  pinTlBtn.textContent = tlPinned ? \'Unpin ⤒\' : \'Pin bottom ⤓\';\n  pinTlBtn.title = tlPinned ? \'Return timeline to normal position at bottom of page\' : \'Pin timeline as a persistent bar at the bottom of the screen\';\n}\npinTlBtn.addEventListener(\'click\', () => { tlPinned = !tlPinned; tlHidden = false; applyTlDockState(); render(); });\nhideTlBtn.addEventListener(\'click\', () => { tlHidden = true; hideTlTip(); applyTlDockState(); });\nshowTlTab.addEventListener(\'click\', () => { tlHidden = false; applyTlDockState(); render(); });\napplyTlDockState();\n\nvid.addEventListener(\'loadedmetadata\', () => { render(); });\nrender();\n</script>\n</body>\n</html>'
+        .replace("__TITLE__", title)
+        .replace("__GAME__", str(meta["game"]))
+        .replace("__BLUE__", html.escape(str(meta["blue_team"])))
+        .replace("__RED__", html.escape(str(meta["red_team"])))
+        .replace("__FPS__", f"{meta['hud_fps']:g}")
+        .replace("__ROWS__", f"{meta['rows_10fps']:,}")
+        .replace("__VIDEO__", html.escape(rel_video))
+        .replace("__PAYLOAD__", payload)
+    )
     out_path.write_text(doc, encoding="utf-8")
 
 
@@ -1257,7 +1276,8 @@ def main() -> None:
                 raise SystemExit(f"Existing Parquet/meta not found for --rebuild-viewer: {hud_path}")
             df_10 = pd.read_parquet(str(hud_path))
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            meta["events"] = extract_timeline_events(df_10, meta["blue_team"], meta["red_team"])
+            evs_rebuilt, _kf_s = extract_timeline_events(df_10, meta["blue_team"], meta["red_team"], roster=meta.get("roster"))
+            meta["events"] = evs_rebuilt
             meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
             generate_ingame_html_viewer(meta, df_10, video, dd_dir, html_path)
             print(f"Rebuilt HTML viewer with {len(meta['events'])} timeline events -> {html_path}", flush=True)
@@ -1270,7 +1290,7 @@ def main() -> None:
             flush=True,
         )
 
-        hud_rows, captured = run_parallel_10fps_extraction(
+        hud_rows, captured, gold_qa, towers_qa, kills_qa, kf_events = run_parallel_10fps_extraction(
             video, ig_start, ig_end, args.fps, hwaccel, args.workers, roster_champ_ids, dd_dir
         )
 
@@ -1293,6 +1313,12 @@ def main() -> None:
             if in_rep:
                 replay_intervals.append([round(rep_s, 1), round(float(df_10.iloc[-1]["t_sec"]), 1)])
 
+        timeline_events, kf_stats = extract_timeline_events(
+            df_10, g_draft["blue_side"]["team"], g_draft["red_side"]["team"],
+            roster=roster, kill_feed_events=kf_events,
+        )
+        kills_qa.update(kf_stats)
+
         meta = {
             "schema_version": "1.0",
             "source_video": str(video),
@@ -1312,7 +1338,10 @@ def main() -> None:
             "columns_10fps": len(df_10.columns),
             "hud_mode_frames": mode_counts,
             "replay_intervals_sec": replay_intervals,
-            "events": extract_timeline_events(df_10, g_draft["blue_side"]["team"], g_draft["red_side"]["team"]),
+            "gold_qa": gold_qa,
+            "towers_qa": towers_qa,
+            "kills_qa": kills_qa,
+            "events": timeline_events,
             "roster": roster,
             "files": {
                 "hud_10fps_parquet": hud_path.name,
@@ -1332,6 +1361,30 @@ def main() -> None:
         print(f"    HTML Viewer   : {html_path.name}", flush=True)
         print(f"    HUD modes     : {mode_counts}", flush=True)
         print(f"    Replays found : {len(replay_intervals)} {replay_intervals[:6]}", flush=True)
+        print(
+            f"    Gold QA       : ok={gold_qa.get('gold_check_ok_pct')}% | "
+            f"occ={gold_qa.get('occluded_frames')} (cf={gold_qa.get('occluded_carry_forward_frames')}, null={gold_qa.get('occluded_prestart_null_frames')}) | "
+            f"2nd_attempt={gold_qa.get('second_attempt_frames')} | win_ocr={gold_qa.get('windows_ocr_resolved_frames')}/{gold_qa.get('windows_ocr_queried_frames')} | "
+            f"drops={gold_qa.get('monotonic_violations_remaining')} pill_err={gold_qa.get('pill_mismatches_remaining')} absent_err={gold_qa.get('pill_absent_large_diff_remaining')}",
+            flush=True,
+        )
+        print(
+            f"    Towers QA     : ok={towers_qa.get('towers_check_ok_pct')}% | "
+            f"final={towers_qa.get('final_blue_towers')}-{towers_qa.get('final_red_towers')} | "
+            f"occ={towers_qa.get('occluded_frames')} (cf={towers_qa.get('occluded_carry_forward_frames')}, null={towers_qa.get('occluded_prestart_null_frames')}) | "
+            f"2nd_attempt={towers_qa.get('second_attempt_frames')} | stage2={towers_qa.get('stage2_resolved_frames')}/{towers_qa.get('stage2_verified_frames')} | "
+            f"drops={towers_qa.get('monotonic_violations_remaining')} oor={towers_qa.get('out_of_range_remaining')}",
+            flush=True,
+        )
+        print(
+            f"    Kills QA      : ok={kills_qa.get('kills_check_ok_pct')}% | "
+            f"final={kills_qa.get('final_blue_kills')}-{kills_qa.get('final_red_kills')} | "
+            f"occ={kills_qa.get('occluded_frames')} (cf={kills_qa.get('occluded_carry_forward_frames')}, null={kills_qa.get('occluded_prestart_null_frames')}) | "
+            f"2nd_attempt={kills_qa.get('second_attempt_frames')} | stage2={kills_qa.get('stage2_resolved_frames')}/{kills_qa.get('stage2_verified_frames')} | "
+            f"drops={kills_qa.get('monotonic_violations_remaining')} oor={kills_qa.get('out_of_range_remaining')} | "
+            f"feed={kills_qa.get('kill_events_matched_to_feed')}/{kills_qa.get('kill_events_total')} (replay={kills_qa.get('kill_events_unmatched_replay')}, unused={kills_qa.get('kill_feed_events_unused')})",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

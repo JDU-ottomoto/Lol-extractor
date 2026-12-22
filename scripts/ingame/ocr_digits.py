@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,10 @@ def extract_fg_mask(bgr: np.ndarray, mode: str = "bright", thresh: int = 135) ->
     if mode == "white_strict":
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
         mask = (hsv[:, :, 2] >= max(165, thresh)) & (hsv[:, :, 1] <= 65)
+        return mask.astype(np.uint8) * 255
+    if mode == "white_pill":
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        mask = (hsv[:, :, 2] >= thresh) & (hsv[:, :, 1] <= 115)
         return mask.astype(np.uint8) * 255
     if mode == "plate":
         # Turret plate digits are bright white/light-gray pixels on dark-blue or dark-red shield interior.
@@ -135,6 +141,93 @@ def normalize_glyph(mask_crop: np.ndarray) -> np.ndarray:
     return resized
 
 
+@dataclass(frozen=True)
+class GoldRead:
+    val: float | None
+    conf: float
+    min_margin: float
+    raw_txt: str
+    candidates: tuple[float, ...]
+    exact_format: bool
+
+
+@dataclass(frozen=True)
+class TowerRead:
+    val: int | None
+    conf: float
+    min_margin: float
+    raw_txt: str
+    candidates: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class KillRead:
+    val: int | None
+    conf: float
+    min_margin: float
+    raw_txt: str
+    candidates: tuple[int, ...]
+
+
+def _parse_tower_str(s: str) -> int | None:
+    """Strictly parse top-HUD tower count ('0'..'11')."""
+    t = s.strip()
+    if re.fullmatch(r"(?:[0-9]|1[01])", t):
+        return int(t)
+    return None
+
+
+def _parse_kill_str(s: str) -> int | None:
+    """Strictly parse top-HUD kill count ('0'..'99')."""
+    t = s.strip()
+    if re.fullmatch(r"\d{1,2}", t):
+        return int(t)
+    return None
+
+
+def disambiguate_bold_0689(gray_crop: np.ndarray) -> str:
+    """Deterministically separate Worlds 2026 ultra-bold '0', '6', '8', '9' via native notch/crossbar intensity."""
+    sub = cv2.resize(gray_crop, (12, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
+    n6 = float(sub[9:10, 8:12].mean())     # '6' upper-right cutout (~70..95 vs ~224..248)
+    n9 = float(sub[14:16, 0:4].mean())     # '9' lower-left cutout (~119..140 vs ~225..247)
+    mid = float(sub[10:14, 4:8].mean())    # '0' hollow center (~183..192 vs ~239..246)
+    wl = float(sub[10:13, 0:2].mean())     # '8' left waist indent (~110..172 vs ~226..245)
+    if n6 < 160.0:
+        return "6"
+    if n9 < 182.0:
+        return "9"
+    if mid < 215.0 and wl > 195.0:
+        return "0"
+    return "8"
+
+
+def _parse_gold_str(s: str) -> tuple[float | None, bool]:
+    """Strictly parse team gold string like '61.2K' (fallback '612K' -> 61.2)."""
+    t = s.strip().upper().replace("+", "")
+    m = re.fullmatch(r"(\d{1,3})\.(\d)K", t)
+    if m:
+        return round(float(f"{m.group(1)}.{m.group(2)}"), 1), True
+    m2 = re.fullmatch(r"(\d{2,4})K", t)
+    if m2:
+        return round(int(m2.group(1)) / 10.0, 1), False
+    return None, False
+
+
+def _parse_pill_str(s: str) -> tuple[float | None, bool]:
+    """Strictly parse gold diff pill string like '+1.2K' (fallback '+12K'/'12' -> 1.2)."""
+    t = s.strip().upper()
+    m = re.fullmatch(r"\+?(\d{1,2})\.(\d)K", t)
+    if m:
+        return round(float(f"{m.group(1)}.{m.group(2)}"), 1), True
+    m2 = re.fullmatch(r"\+?(\d{1,2})\.(\d)", t)
+    if m2:
+        return round(float(f"{m2.group(1)}.{m2.group(2)}"), 1), False
+    m3 = re.fullmatch(r"\+?(\d{2,3})K?", t)
+    if m3 and "." not in t:
+        return round(int(m3.group(1)) / 10.0, 1), False
+    return None, False
+
+
 class DigitReader:
     """Multi-bank OpenCV template OCR engine (<0.5 ms per HUD field)."""
 
@@ -160,9 +253,14 @@ class DigitReader:
             vecs = vecs - vecs.mean(axis=1, keepdims=True)
             norms = np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-6
             vecs = vecs / norms
+            # Precompute [0, 1] normalized flattened templates for L1 stroke-notch discrimination
+            flat01 = raw_tmpls.reshape(len(chars), -1)
+            mx = flat01.max(axis=1, keepdims=True)
+            flat01 = np.where(mx > 1.0, flat01 / np.maximum(mx, 1.0), flat01)
             self.banks[bank_name] = {
                 "chars": chars,
                 "vecs": vecs,
+                "norm01": flat01,
                 "aspects": aspects,
                 "rel_hs": rel_hs,
                 "raw": raw_tmpls,
@@ -170,6 +268,105 @@ class DigitReader:
 
     def has_bank(self, bank: str) -> bool:
         return bank in self.banks and len(self.banks[bank]["chars"]) > 0
+
+    def read_text_with_candidates(
+        self,
+        bgr: np.ndarray,
+        bank: str,
+        allowed: str | None = None,
+        mode: str = "bright",
+        thresh: int = 135,
+        min_h: int = 5,
+        max_aspect_split: float = 1.15,
+        min_score: float = 0.42,
+    ) -> tuple[str, float, float, list[list[tuple[str, float]]]]:
+        """Read a short numeric string and return (text, mean_conf, min_margin, per_box_top2)."""
+        if bank not in self.banks:
+            if not self.banks:
+                return "", 0.0, 0.0, []
+            bank = next(iter(self.banks.keys()))
+
+        mask = extract_fg_mask(bgr, mode=mode, thresh=thresh)
+        boxes = segment_glyph_boxes(mask, min_h=min_h, max_aspect_split=max_aspect_split)
+        if not boxes:
+            return "", 0.0, 0.0, []
+
+        binfo = self.banks[bank]
+        chars: list[str] = binfo["chars"]
+        vecs: np.ndarray = binfo["vecs"]
+        norm01: np.ndarray = binfo["norm01"]
+        aspects: np.ndarray = binfo["aspects"]
+        rel_hs: np.ndarray = binfo["rel_hs"]
+
+        if allowed is not None:
+            keep = [i for i, ch in enumerate(chars) if ch in allowed]
+            if not keep:
+                return "", 0.0, 0.0, []
+            chars = [chars[i] for i in keep]
+            vecs = vecs[keep]
+            norm01 = norm01[keep]
+            aspects = aspects[keep]
+            rel_hs = rel_hs[keep]
+
+        tall_hs = [b[3] for b in boxes if b[3] >= min_h]
+        ref_h = float(np.median(tall_hs)) if tall_hs else float(max(b[3] for b in boxes))
+
+        out_chars: list[str] = []
+        confs: list[float] = []
+        margins: list[float] = []
+        per_box_top2: list[list[tuple[str, float]]] = []
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+        for x, y, w, h in boxes:
+            aspect = float(w) / max(float(h), 1.0)
+            rel_h = float(h) / max(ref_h, 1.0)
+
+            # Strict bottom-aligned punctuation fast-path for '.' (never swallows vertically-centered '+')
+            if allowed and "." in allowed and rel_h < 0.38 and w <= max(6, ref_h * 0.45) and y > mask.shape[0] * 0.50:
+                out_chars.append(".")
+                confs.append(0.95)
+                margins.append(1.0)
+                per_box_top2.append([(".", 0.95)])
+                continue
+
+            sub_m = mask[y:y + h, x:x + w]
+            sub_g = gray[y:y + h, x:x + w]
+            glyph_src = np.where(sub_m > 0, sub_g, 0)
+            norm_img = normalize_glyph(glyph_src).ravel()
+            norm_vec = norm_img - norm_img.mean()
+            denom = float(np.linalg.norm(norm_vec))
+            if denom < 1e-4:
+                continue
+            norm_vec /= denom
+
+            g01 = norm_img / max(float(norm_img.max()), 1.0)
+            sims = vecs @ norm_vec
+            l1_pen = np.abs(norm01 - g01[None, :]).mean(axis=1) * 0.45
+            aspect_pen = np.abs(aspects - aspect) * 0.28
+            relh_pen = np.abs(rel_hs - rel_h) * 0.35
+            adj = sims - l1_pen - aspect_pen - relh_pen
+
+            order = np.argsort(adj)[::-1]
+            best_i = int(order[0])
+            best_s = float(sims[best_i])
+            if bank in ("gold_top", "top_bold") and chars[best_i] in ("0", "6", "8", "9") and h >= 14:
+                true_ch = disambiguate_bold_0689(gray[y:y + h, x:x + w])
+                if true_ch in chars:
+                    adj[chars.index(true_ch)] += 0.35
+                    order = np.argsort(adj)[::-1]
+                    best_i = int(order[0])
+                    best_s = float(max(sims[best_i], 0.85))
+            if best_s >= min_score:
+                top2 = [(chars[int(i)], float(adj[int(i)])) for i in order[:2]]
+                box_margin = (top2[0][1] - top2[1][1]) if len(top2) >= 2 else 1.0
+                out_chars.append(chars[best_i])
+                confs.append(best_s)
+                margins.append(box_margin)
+                per_box_top2.append(top2)
+
+        if not out_chars:
+            return "", 0.0, 0.0, []
+        return "".join(out_chars), float(np.mean(confs)), float(min(margins)), per_box_top2
 
     def read_text(
         self,
@@ -183,74 +380,11 @@ class DigitReader:
         min_score: float = 0.42,
     ) -> tuple[str, float]:
         """Read a short numeric string from a BGR crop using calibrated glyph bank."""
-        if bank not in self.banks:
-            # Fallback to any loaded bank if requested bank wasn't calibrated yet
-            if not self.banks:
-                return "", 0.0
-            bank = next(iter(self.banks.keys()))
-
-        mask = extract_fg_mask(bgr, mode=mode, thresh=thresh)
-        boxes = segment_glyph_boxes(mask, min_h=min_h, max_aspect_split=max_aspect_split)
-        if not boxes:
-            return "", 0.0
-
-        binfo = self.banks[bank]
-        chars: list[str] = binfo["chars"]
-        vecs: np.ndarray = binfo["vecs"]
-        aspects: np.ndarray = binfo["aspects"]
-        rel_hs: np.ndarray = binfo["rel_hs"]
-
-        if allowed is not None:
-            keep = [i for i, ch in enumerate(chars) if ch in allowed]
-            if not keep:
-                return "", 0.0
-            chars = [chars[i] for i in keep]
-            vecs = vecs[keep]
-            aspects = aspects[keep]
-            rel_hs = rel_hs[keep]
-
-        tall_hs = [b[3] for b in boxes if b[3] >= min_h]
-        ref_h = float(np.median(tall_hs)) if tall_hs else float(max(b[3] for b in boxes))
-
-        out_chars: list[str] = []
-        confs: list[float] = []
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-
-        for x, y, w, h in boxes:
-            aspect = float(w) / max(float(h), 1.0)
-            rel_h = float(h) / max(ref_h, 1.0)
-
-            # Fast punctuation heuristics for '.' and ':' when allowed
-            if allowed and "." in allowed and rel_h < 0.45 and w <= max(5, ref_h * 0.45) and y > mask.shape[0] * 0.42:
-                out_chars.append(".")
-                confs.append(0.95)
-                continue
-
-            # Blend binary mask + grayscale intensity for smooth anti-aliased glyph matching!
-            sub_m = mask[y:y + h, x:x + w]
-            sub_g = gray[y:y + h, x:x + w]
-            glyph_src = np.where(sub_m > 0, sub_g, 0)
-            norm = normalize_glyph(glyph_src).ravel()
-            norm = norm - norm.mean()
-            denom = float(np.linalg.norm(norm))
-            if denom < 1e-4:
-                continue
-            norm /= denom
-
-            sims = vecs @ norm
-            # Penalize large aspect-ratio or relative-height mismatch (separates '1' from '7'/'0', '.' from '0', etc.)
-            aspect_pen = np.abs(aspects - aspect) * 0.28
-            relh_pen = np.abs(rel_hs - rel_h) * 0.35
-            adj = sims - aspect_pen - relh_pen
-            best_i = int(np.argmax(adj))
-            best_s = float(sims[best_i])
-            if best_s >= min_score:
-                out_chars.append(chars[best_i])
-                confs.append(best_s)
-
-        if not out_chars:
-            return "", 0.0
-        return "".join(out_chars), float(np.mean(confs))
+        txt, conf, _margin, _top2 = self.read_text_with_candidates(
+            bgr, bank, allowed=allowed, mode=mode, thresh=thresh,
+            min_h=min_h, max_aspect_split=max_aspect_split, min_score=min_score,
+        )
+        return txt, conf
 
     # --- High-level typed field parsers ---
 
@@ -308,6 +442,151 @@ class DigitReader:
         if "." not in m.group(1) and "K" in t and val >= 100:
             val /= 10.0
         return round(val, 2), conf
+
+    def _expand_candidates(
+        self,
+        per_box_top2: list[list[tuple[str, float]]],
+        parser_fn,
+        lo: float,
+        hi: float,
+        primary_val: float | None,
+        max_candidates: int = 6,
+    ) -> tuple[float, ...]:
+        """Generate deduplicated candidate floats by substituting top-2 ambiguous positions."""
+        out: list[float] = []
+        if primary_val is not None and lo <= primary_val <= hi:
+            out.append(primary_val)
+        if not per_box_top2:
+            return tuple(out)
+
+        # Rank positions by smallest margin (most ambiguous first)
+        amb: list[tuple[float, int]] = []
+        for idx, top2 in enumerate(per_box_top2):
+            if len(top2) >= 2:
+                margin = top2[0][1] - top2[1][1]
+                both_digits = top2[0][0].isdigit() and top2[1][0].isdigit()
+                if margin < 0.12 or (both_digits and margin < 0.18):
+                    amb.append((margin, idx))
+        amb.sort()
+        use_pos = {idx for _, idx in amb[:2]}
+        choices = [
+            [ch for ch, _ in top2[:2]] if idx in use_pos else [top2[0][0]]
+            for idx, top2 in enumerate(per_box_top2)
+        ]
+        for combo in product(*choices):
+            val, _ = parser_fn("".join(combo))
+            if val is not None and lo <= val <= hi and val not in out:
+                out.append(val)
+                if len(out) >= max_candidates:
+                    break
+        return tuple(out)
+
+    def parse_team_gold_k(
+        self, bgr: np.ndarray, bank: str = "gold_top", mode: str = "white", thresh: int = 165
+    ) -> GoldRead:
+        """Strictly parse team gold ('2.5K', '61.2K', '104.3K') with top-2 digit candidates."""
+        use_bank = bank if self.has_bank(bank) else "top_bold"
+        txt, conf, min_margin, per_box_top2 = self.read_text_with_candidates(
+            bgr, use_bank, allowed="0123456789.K", mode=mode, thresh=thresh,
+            min_h=8, max_aspect_split=1.10,
+        )
+        val, exact = _parse_gold_str(txt)
+        if val is not None and not (2.0 <= val <= 150.0):
+            val, exact = None, False
+        cands = self._expand_candidates(per_box_top2, _parse_gold_str, 2.0, 150.0, val)
+        return GoldRead(
+            val=val, conf=conf, min_margin=min_margin, raw_txt=txt,
+            candidates=cands, exact_format=exact,
+        )
+
+    def parse_top_tower_count(
+        self, bgr: np.ndarray, bank: str = "gold_top", mode: str = "white", thresh: int = 165
+    ) -> TowerRead:
+        """Strictly parse top-HUD team tower count (0..11) using clean 24px bold condensed bank."""
+        use_bank = bank if self.has_bank(bank) else "top_bold"
+        txt, conf, min_margin, per_box_top2 = self.read_text_with_candidates(
+            bgr, use_bank, allowed="0123456789", mode=mode, thresh=thresh,
+            min_h=10, max_aspect_split=1.10,
+        )
+        val = _parse_tower_str(txt)
+        cands: list[int] = []
+        if val is not None:
+            cands.append(val)
+        if per_box_top2:
+            amb: list[tuple[float, int]] = []
+            for idx, top2 in enumerate(per_box_top2):
+                if len(top2) >= 2 and (top2[0][1] - top2[1][1]) < 0.14:
+                    amb.append((top2[0][1] - top2[1][1], idx))
+            amb.sort()
+            use_pos = {idx for _, idx in amb[:2]}
+            choices = [
+                [ch for ch, _ in top2[:2]] if idx in use_pos else [top2[0][0]]
+                for idx, top2 in enumerate(per_box_top2)
+            ]
+            for combo in product(*choices):
+                cv = _parse_tower_str("".join(combo))
+                if cv is not None and cv not in cands:
+                    cands.append(cv)
+                    if len(cands) >= 6:
+                        break
+        return TowerRead(
+            val=val, conf=conf, min_margin=min_margin, raw_txt=txt, candidates=tuple(cands),
+        )
+
+    def parse_gold_pill_k(
+        self, bgr: np.ndarray, bank: str = "gold_pill", mode: str = "white_pill", thresh: int = 145
+    ) -> GoldRead:
+        """Strictly parse upscaled gold-diff pill ('+0.4K', '+1.2K', '+11.0K') with candidates."""
+        if bgr.size == 0:
+            return GoldRead(val=None, conf=0.0, min_margin=0.0, raw_txt="", candidates=(), exact_format=False)
+        up = cv2.resize(bgr, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        use_bank = bank if self.has_bank(bank) else "hud_small"
+        txt, conf, min_margin, per_box_top2 = self.read_text_with_candidates(
+            up, use_bank, allowed="+0123456789.K", mode=mode, thresh=thresh,
+            min_h=10, max_aspect_split=1.05, min_score=0.38,
+        )
+        val, exact = _parse_pill_str(txt)
+        if val is not None and not (0.1 <= val <= 45.0):
+            val, exact = None, False
+        cands = self._expand_candidates(per_box_top2, _parse_pill_str, 0.1, 45.0, val)
+        return GoldRead(
+            val=val, conf=conf, min_margin=min_margin, raw_txt=txt,
+            candidates=cands, exact_format=exact,
+        )
+
+    def parse_top_kill_count(
+        self, bgr: np.ndarray, bank: str = "gold_top", mode: str = "white", thresh: int = 165
+    ) -> KillRead:
+        """Strictly parse top-HUD team kill count (0..99) using clean 31px bold condensed bank."""
+        use_bank = bank if self.has_bank(bank) else "top_bold"
+        txt, conf, min_margin, per_box_top2 = self.read_text_with_candidates(
+            bgr, use_bank, allowed="0123456789", mode=mode, thresh=thresh,
+            min_h=14, max_aspect_split=1.10,
+        )
+        val = _parse_kill_str(txt)
+        cands: list[int] = []
+        if val is not None:
+            cands.append(val)
+        if per_box_top2:
+            amb: list[tuple[float, int]] = []
+            for idx, top2 in enumerate(per_box_top2):
+                if len(top2) >= 2 and (top2[0][1] - top2[1][1]) < 0.14:
+                    amb.append((top2[0][1] - top2[1][1], idx))
+            amb.sort()
+            use_pos = {idx for _, idx in amb[:2]}
+            choices = [
+                [ch for ch, _ in top2[:2]] if idx in use_pos else [top2[0][0]]
+                for idx, top2 in enumerate(per_box_top2)
+            ]
+            for combo in product(*choices):
+                cv = _parse_kill_str("".join(combo))
+                if cv is not None and cv not in cands:
+                    cands.append(cv)
+                    if len(cands) >= 6:
+                        break
+        return KillRead(
+            val=val, conf=conf, min_margin=min_margin, raw_txt=txt, candidates=tuple(cands),
+        )
 
     def parse_lane_gold_diff(
         self, bgr: np.ndarray, bank: str = "hud_small", mode: str = "white", thresh: int = 145

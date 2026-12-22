@@ -7,8 +7,58 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .layout import BLUE_DRAGON_SLOTS, RED_DRAGON_SLOTS, TOP_LEFT_STRIP, TOP_ROIS
+from .layout import (
+    BLUE_DRAGON_SLOTS,
+    RED_DRAGON_SLOTS,
+    TOP_GOLD_ANCHOR_ROIS,
+    TOP_LEFT_STRIP,
+    TOP_ROIS,
+    TOP_TOWER_ANCHOR_ROIS,
+)
 from .ocr_digits import DigitReader
+
+
+def _ncc_unit(vec: np.ndarray, patch_bgr: np.ndarray) -> float:
+    g = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32).ravel()
+    g = g - g.mean()
+    denom = float(np.linalg.norm(g))
+    if denom < 1e-6:
+        return 0.0
+    return float((g / denom) @ vec)
+
+
+def _detect_pill_side(b_pill: np.ndarray, r_pill: np.ndarray) -> str:
+    bhsv = cv2.cvtColor(b_pill, cv2.COLOR_BGR2HSV)
+    rhsv = cv2.cvtColor(r_pill, cv2.COLOR_BGR2HSV)
+    b_on = float(((bhsv[:, :, 0] >= 95) & (bhsv[:, :, 0] <= 125) & (bhsv[:, :, 1] > 120) & (bhsv[:, :, 2] > 110)).mean()) > 0.22
+    r_on = float((((rhsv[:, :, 0] <= 12) | (rhsv[:, :, 0] >= 168)) & (rhsv[:, :, 1] > 120) & (rhsv[:, :, 2] > 110)).mean()) > 0.22
+    if b_on and not r_on:
+        return "blue"
+    if r_on and not b_on:
+        return "red"
+    return "none"
+
+
+def _is_gold_consistent(
+    bg: float | None,
+    rg: float | None,
+    pval: float | None,
+    pside: str,
+    prev_bg: float | None,
+    prev_rg: float | None,
+) -> tuple[bool, bool]:
+    if bg is None or rg is None or not (2.0 <= bg <= 150.0) or not (2.0 <= rg <= 150.0):
+        return False, False
+    diff = bg - rg
+    if pside == "blue":
+        pill_ok = pval is not None and pval > 0 and abs(diff - pval) <= 0.15
+    elif pside == "red":
+        pill_ok = pval is not None and pval < 0 and abs(diff - pval) <= 0.15
+    else:
+        pill_ok = abs(diff) <= 0.55
+    bg_ok = prev_bg is None or (-0.05 <= (bg - prev_bg) <= 2.5)
+    rg_ok = prev_rg is None or (-0.05 <= (rg - prev_rg) <= 2.5)
+    return pill_ok, (bg_ok and rg_ok)
 
 
 def _roi_sig(crop: np.ndarray) -> np.ndarray:
@@ -81,6 +131,70 @@ class TopZoneExtractor:
         self.reader = reader
         self._sigs: dict[str, np.ndarray] = {}
         self._cache: dict[str, Any] = {}
+        self._gold_anchors: dict[str, np.ndarray] = {}
+        self._tower_anchors: dict[str, np.ndarray] = {}
+        self._load_gold_anchors()
+        self._load_tower_anchors()
+
+    def _load_tower_anchors(self) -> None:
+        ap = self.reader.profile_dir / "top_tower_anchors.npz"
+        if not ap.exists():
+            return
+        arrs = np.load(str(ap))
+        for k in ("blue_tower_icon", "red_tower_icon"):
+            if k in arrs:
+                v = arrs[k].astype(np.float32).ravel()
+                v = v - v.mean()
+                norm = float(np.linalg.norm(v))
+                if norm > 1e-6:
+                    self._tower_anchors[k] = v / norm
+
+    def is_tower_bar_visible(self, frame: np.ndarray) -> tuple[bool, float]:
+        # Do NOT depend on blue_coin/red_coin because coins shift horizontally when tower count becomes 2 digits (10/11)!
+        if "blue_tower_icon" not in self._tower_anchors or "red_tower_icon" not in self._tower_anchors:
+            return self.is_gold_bar_visible(frame)
+        b_ncc = _ncc_unit(self._tower_anchors["blue_tower_icon"], self._crop(frame, TOP_TOWER_ANCHOR_ROIS["blue_tower_icon"]))
+        r_ncc = _ncc_unit(self._tower_anchors["red_tower_icon"], self._crop(frame, TOP_TOWER_ANCHOR_ROIS["red_tower_icon"]))
+        scores = [b_ncc, r_ncc]
+        if "center_logo" in self._gold_anchors:
+            c_ncc = _ncc_unit(self._gold_anchors["center_logo"], self._crop(frame, TOP_GOLD_ANCHOR_ROIS["center_logo"]))
+            scores.append(c_ncc)
+        tw_score = min(scores)
+        return tw_score >= 0.72, tw_score
+
+    def is_kills_bar_visible(self, frame: np.ndarray) -> tuple[bool, float]:
+        # Uses coin-shift-free anchors: center_logo + blue/red turret icons.
+        scores: list[float] = []
+        if "center_logo" in self._gold_anchors:
+            scores.append(_ncc_unit(self._gold_anchors["center_logo"], self._crop(frame, TOP_GOLD_ANCHOR_ROIS["center_logo"])))
+        if "blue_tower_icon" in self._tower_anchors and "red_tower_icon" in self._tower_anchors:
+            scores.append(_ncc_unit(self._tower_anchors["blue_tower_icon"], self._crop(frame, TOP_TOWER_ANCHOR_ROIS["blue_tower_icon"])))
+            scores.append(_ncc_unit(self._tower_anchors["red_tower_icon"], self._crop(frame, TOP_TOWER_ANCHOR_ROIS["red_tower_icon"])))
+        if not scores:
+            return True, 1.0
+        score = min(scores)
+        return score >= 0.72, score
+
+    def _load_gold_anchors(self) -> None:
+        ap = self.reader.profile_dir / "top_gold_anchors.npz"
+        if not ap.exists():
+            return
+        arrs = np.load(str(ap))
+        for k in ("blue_coin", "red_coin", "center_logo"):
+            if k in arrs:
+                v = arrs[k].astype(np.float32).ravel()
+                v = v - v.mean()
+                norm = float(np.linalg.norm(v))
+                if norm > 1e-6:
+                    self._gold_anchors[k] = v / norm
+
+    def is_gold_bar_visible(self, frame: np.ndarray) -> tuple[bool, float]:
+        if "blue_coin" not in self._gold_anchors or "red_coin" not in self._gold_anchors:
+            return True, 1.0
+        b_ncc = _ncc_unit(self._gold_anchors["blue_coin"], self._crop(frame, TOP_GOLD_ANCHOR_ROIS["blue_coin"]))
+        r_ncc = _ncc_unit(self._gold_anchors["red_coin"], self._crop(frame, TOP_GOLD_ANCHOR_ROIS["red_coin"]))
+        score = min(b_ncc, r_ncc)
+        return score >= 0.72, score
 
     def _dirty(self, key: str, crop: np.ndarray, thresh: float = 3.2) -> bool:
         sig = _roi_sig(crop)
@@ -199,13 +313,13 @@ class TopZoneExtractor:
                         self._cache["_clk_rejects"] = 0
         out["game_clock_sec"] = self._cache.get("game_clock_sec")
 
-        # 2. Integer counters: kills, towers, grubs (monotonic non-decreasing with small-jump guard!)
-        for field in ("blue_kills", "red_kills", "blue_towers", "red_towers", "blue_grubs", "red_grubs"):
+        # 2. Integer counters: grubs (monotonic non-decreasing with small-jump guard!)
+        for field in ("blue_grubs", "red_grubs"):
             crop = self._crop(frame, TOP_ROIS[field])
             if self._dirty(field, crop, thresh=3.0) or field not in self._cache:
                 val, _ = self.reader.parse_int(crop, bank="top_bold", mode="white", thresh=165, min_h=8)
                 prev_v = self._cache.get(field)
-                max_cap = 11 if "towers" in field else (6 if "grubs" in field else 99)
+                max_cap = 6 if "grubs" in field else 99
                 if val is not None and 0 <= val <= max_cap:
                     if prev_v is None or (0 <= val - prev_v <= 3):
                         self._cache[field] = val
@@ -218,51 +332,327 @@ class TopZoneExtractor:
                             self._cache[f"_rej_{field}"] = 0
             out[field] = self._cache.get(field)
 
-        # 3. Team Gold (K) & Global Gold Diff (sanity guard: team gold cannot jump >3.5K in 0.1s!)
-        for field in ("blue_gold", "red_gold"):
-            crop = self._crop(frame, TOP_ROIS[field])
-            if self._dirty(field, crop, thresh=2.8) or field not in self._cache:
-                val, _ = self.reader.parse_gold_k(crop, bank="top_bold", mode="white", thresh=165)
-                prev_g = self._cache.get(field)
-                if val is not None and 2.0 <= val <= 150.0:
-                    if prev_g is None or (-0.4 <= val - prev_g <= 3.5):
-                        self._cache[field] = val
-                        self._cache[f"_rej_{field}"] = 0
-                    else:
-                        rej = self._cache.get(f"_rej_{field}", 0) + 1
-                        self._cache[f"_rej_{field}"] = rej
-                        if rej >= 5:
-                            self._cache[field] = val
-                            self._cache[f"_rej_{field}"] = 0
-        bg = self._cache.get("blue_gold")
-        rg = self._cache.get("red_gold")
-        out["blue_gold_k"] = bg
-        out["red_gold_k"] = rg
-
-        # Check blue/red gold diff pills directly (+1.1K etc.) and cross-check with bg - rg
-        b_pill = self._crop(frame, TOP_ROIS["blue_gold_diff"])
-        r_pill = self._crop(frame, TOP_ROIS["red_gold_diff"])
-        pill_diff: float | None = None
-        if self._dirty("gold_diff_pills", np.hstack([b_pill, r_pill]), thresh=3.5) or "pill_diff" not in self._cache:
-            bhsv = cv2.cvtColor(b_pill, cv2.COLOR_BGR2HSV)
-            rhsv = cv2.cvtColor(r_pill, cv2.COLOR_BGR2HSV)
-            b_on = float(((bhsv[:, :, 0] >= 95) & (bhsv[:, :, 0] <= 125) & (bhsv[:, :, 1] > 120) & (bhsv[:, :, 2] > 110)).mean()) > 0.25
-            r_on = float((((rhsv[:, :, 0] <= 12) | (rhsv[:, :, 0] >= 168)) & (rhsv[:, :, 1] > 120) & (rhsv[:, :, 2] > 110)).mean()) > 0.25
-            if b_on:
-                v, _ = self.reader.parse_gold_k(b_pill, bank="hud_small", mode="white", thresh=160)
-                pill_diff = round(v, 2) if v is not None else None
-            elif r_on:
-                v, _ = self.reader.parse_gold_k(r_pill, bank="hud_small", mode="white", thresh=160)
-                pill_diff = round(-v, 2) if v is not None else None
-            else:
-                pill_diff = None
-            self._cache["pill_diff"] = pill_diff
-        pill_diff = self._cache.get("pill_diff")
-        if bg is not None and rg is not None:
-            out["gold_diff_k"] = round(bg - rg, 2)
+        # 2b. Top-HUD Team Towers (0..11) with turret-icon + coin anchor guard + 24px gold_top bank
+        tw_vis, _tw_score = self.is_tower_bar_visible(frame)
+        if not tw_vis:
+            self._sigs.pop("towers_bundle", None)
+            out["blue_towers"] = self._cache.get("blue_towers")
+            out["red_towers"] = self._cache.get("red_towers")
+            out["towers_occluded"] = True
+            out["towers_second_attempt"] = False
+            out["towers_check_ok"] = True
+            out["_towers_needs_recheck"] = False
+            out["_towers_changed"] = False
         else:
-            out["gold_diff_k"] = pill_diff
-        out["gold_diff_pill_k"] = pill_diff
+            bt_crop = self._crop(frame, TOP_ROIS["blue_towers"])
+            rt_crop = self._crop(frame, TOP_ROIS["red_towers"])
+            tw_bundle = np.hstack([bt_crop, rt_crop])
+            need_tw = (
+                self._dirty("towers_bundle", tw_bundle, thresh=2.2)
+                or self._cache.get("_last_towers_flagged", False)
+                or "blue_towers" not in self._cache
+                or "red_towers" not in self._cache
+            )
+            changed_now = False
+            if need_tw:
+                prev_bt = self._cache.get("blue_towers")
+                prev_rt = self._cache.get("red_towers")
+
+                def _resolve_one_tower(crop: np.ndarray, prev_v: int | None) -> tuple[int | None, bool, bool]:
+                    r = self.reader.parse_top_tower_count(crop, thresh=165)
+                    val_ok = r.val is not None and 0 <= r.val <= 11
+                    mono_ok = val_ok and (prev_v is None or 0 <= r.val - prev_v <= 2)
+                    qual_ok = val_ok and r.conf >= 0.78 and r.min_margin >= 0.08
+                    if mono_ok and qual_ok:
+                        return r.val, False, False
+
+                    votes: dict[int, int] = {}
+                    cands: list[int] = list(r.candidates)
+                    for th in (150, 165, 180, 195):
+                        rr = self.reader.parse_top_tower_count(crop, thresh=th)
+                        if rr.val is not None and 0 <= rr.val <= 11:
+                            votes[rr.val] = votes.get(rr.val, 0) + 1
+                        for c in rr.candidates:
+                            if 0 <= c <= 11 and c not in cands:
+                                cands.append(c)
+
+                    valid_votes = [
+                        (cnt, v) for v, cnt in votes.items()
+                        if cnt >= 2 and (prev_v is None or 0 <= v - prev_v <= 2)
+                    ]
+                    if valid_votes:
+                        valid_votes.sort(key=lambda x: (-x[0], (x[1] - prev_v) if prev_v is not None else x[1]))
+                        rv = valid_votes[0][1]
+                        flag = (prev_v is None and not qual_ok) or (prev_v is not None and rv - prev_v >= 2)
+                        return rv, True, flag
+
+                    valid_cands = [
+                        c for c in cands
+                        if 0 <= c <= 11 and (prev_v is None or 0 <= c - prev_v <= 2)
+                    ]
+                    if valid_cands:
+                        valid_cands.sort(key=lambda c: (c - prev_v) if prev_v is not None else c)
+                        rv = valid_cands[0]
+                        flag = (prev_v is None) or (rv - prev_v >= 2)
+                        return rv, True, flag
+
+                    # Unresolved -> hold prev on wild jump/drop (never poison cache!)
+                    chosen = r.val
+                    if prev_v is not None and (chosen is None or chosen < prev_v or chosen - prev_v > 3):
+                        chosen = prev_v
+                    return chosen, False, True
+
+                c_bt, sec_b, flag_b = _resolve_one_tower(bt_crop, prev_bt)
+                c_rt, sec_r, flag_r = _resolve_one_tower(rt_crop, prev_rt)
+                changed_now = (
+                    (prev_bt is not None and c_bt is not None and c_bt != prev_bt)
+                    or (prev_rt is not None and c_rt is not None and c_rt != prev_rt)
+                )
+                self._cache["blue_towers"] = c_bt
+                self._cache["red_towers"] = c_rt
+                self._cache["_last_towers_flagged"] = bool(flag_b or flag_r)
+                self._cache["_last_towers_second_attempt"] = bool(sec_b or sec_r)
+
+            out["blue_towers"] = self._cache.get("blue_towers")
+            out["red_towers"] = self._cache.get("red_towers")
+            out["towers_occluded"] = False
+            out["towers_second_attempt"] = bool(self._cache.get("_last_towers_second_attempt", False))
+            out["towers_check_ok"] = not bool(self._cache.get("_last_towers_flagged", False))
+            out["_towers_needs_recheck"] = bool(self._cache.get("_last_towers_flagged", False))
+            out["_towers_changed"] = changed_now
+
+        # 2c. Top-HUD Team Kills (0..99) with center_logo + turret-icon anchor guard + 31px gold_top bank
+        kl_vis, _kl_score = self.is_kills_bar_visible(frame)
+        if not kl_vis:
+            self._sigs.pop("kills_bundle", None)
+            out["blue_kills"] = self._cache.get("blue_kills")
+            out["red_kills"] = self._cache.get("red_kills")
+            out["kills_occluded"] = True
+            out["kills_second_attempt"] = False
+            out["kills_check_ok"] = True
+            out["_kills_needs_recheck"] = False
+            out["_kills_changed"] = False
+        else:
+            bk_crop = self._crop(frame, TOP_ROIS["blue_kills"])
+            rk_crop = self._crop(frame, TOP_ROIS["red_kills"])
+            kl_bundle = np.hstack([bk_crop, rk_crop])
+            need_kl = (
+                self._dirty("kills_bundle", kl_bundle, thresh=2.2)
+                or self._cache.get("_last_kills_flagged", False)
+                or "blue_kills" not in self._cache
+                or "red_kills" not in self._cache
+            )
+            kl_changed_now = False
+            if need_kl:
+                prev_bk = self._cache.get("blue_kills")
+                prev_rk = self._cache.get("red_kills")
+
+                def _resolve_one_kill(crop: np.ndarray, prev_v: int | None) -> tuple[int | None, bool, bool]:
+                    r = self.reader.parse_top_kill_count(crop, thresh=165)
+                    val_ok = r.val is not None and 0 <= r.val <= 99
+                    mono_ok = val_ok and (prev_v is None or 0 <= r.val - prev_v <= 3)
+                    qual_ok = val_ok and r.conf >= 0.78 and r.min_margin >= 0.08
+                    if mono_ok and qual_ok:
+                        return r.val, False, False
+
+                    votes: dict[int, int] = {}
+                    cands: list[int] = list(r.candidates)
+                    for th in (150, 165, 180, 195):
+                        rr = self.reader.parse_top_kill_count(crop, thresh=th)
+                        if rr.val is not None and 0 <= rr.val <= 99:
+                            votes[rr.val] = votes.get(rr.val, 0) + 1
+                        for c in rr.candidates:
+                            if 0 <= c <= 99 and c not in cands:
+                                cands.append(c)
+
+                    valid_votes = [
+                        (cnt, v) for v, cnt in votes.items()
+                        if cnt >= 2 and (prev_v is None or 0 <= v - prev_v <= 3)
+                    ]
+                    if valid_votes:
+                        valid_votes.sort(key=lambda x: (-x[0], (x[1] - prev_v) if prev_v is not None else x[1]))
+                        rv = valid_votes[0][1]
+                        flag = (prev_v is None and not qual_ok) or (prev_v is not None and rv - prev_v >= 3)
+                        return rv, True, flag
+
+                    valid_cands = [
+                        c for c in cands
+                        if 0 <= c <= 99 and (prev_v is None or 0 <= c - prev_v <= 3)
+                    ]
+                    if valid_cands:
+                        valid_cands.sort(key=lambda c: (c - prev_v) if prev_v is not None else c)
+                        rv = valid_cands[0]
+                        flag = (prev_v is None) or (rv - prev_v >= 3)
+                        return rv, True, flag
+
+                    # Unresolved -> hold prev on wild jump (>5) or drop (<prev_v) so cache is never poisoned
+                    chosen = r.val
+                    if prev_v is not None and (chosen is None or chosen < prev_v or chosen - prev_v > 5):
+                        chosen = prev_v
+                    return chosen, False, True
+
+                c_bk, sec_bk, flag_bk = _resolve_one_kill(bk_crop, prev_bk)
+                c_rk, sec_rk, flag_rk = _resolve_one_kill(rk_crop, prev_rk)
+                kl_changed_now = (
+                    (prev_bk is not None and c_bk is not None and c_bk != prev_bk)
+                    or (prev_rk is not None and c_rk is not None and c_rk != prev_rk)
+                )
+                self._cache["blue_kills"] = c_bk
+                self._cache["red_kills"] = c_rk
+                self._cache["_last_kills_flagged"] = bool(flag_bk or flag_rk)
+                self._cache["_last_kills_second_attempt"] = bool(sec_bk or sec_rk)
+
+            out["blue_kills"] = self._cache.get("blue_kills")
+            out["red_kills"] = self._cache.get("red_kills")
+            out["kills_occluded"] = False
+            out["kills_second_attempt"] = bool(self._cache.get("_last_kills_second_attempt", False))
+            out["kills_check_ok"] = not bool(self._cache.get("_last_kills_flagged", False))
+            out["_kills_needs_recheck"] = bool(self._cache.get("_last_kills_flagged", False))
+            out["_kills_changed"] = kl_changed_now
+
+        # 3. Team Gold (K) & Global Gold Diff with coin-anchor overlay guard + pill cross-check + candidate retry
+        visible, _anchor_ncc = self.is_gold_bar_visible(frame)
+        if not visible:
+            # Broadcast banner or transition hides top gold bar -> force fresh read on return & carry forward last valid
+            self._sigs.pop("gold_bundle", None)
+            bg = self._cache.get("blue_gold")
+            rg = self._cache.get("red_gold")
+            pill_diff = self._cache.get("pill_diff")
+            out["blue_gold_k"] = bg
+            out["red_gold_k"] = rg
+            out["gold_diff_k"] = round(bg - rg, 2) if (bg is not None and rg is not None) else None
+            out["gold_diff_pill_k"] = pill_diff
+            out["gold_occluded"] = True
+            out["gold_second_attempt"] = False
+            out["gold_check_ok"] = True
+            out["_gold_needs_recheck"] = False
+            out["_gold_pill_side"] = "occluded"
+        else:
+            bg_crop = self._crop(frame, TOP_ROIS["blue_gold"])
+            rg_crop = self._crop(frame, TOP_ROIS["red_gold"])
+            b_pill = self._crop(frame, TOP_ROIS["blue_gold_diff"])
+            r_pill = self._crop(frame, TOP_ROIS["red_gold_diff"])
+            pill_side = _detect_pill_side(b_pill, r_pill)
+
+            bundle = np.hstack([bg_crop, rg_crop])
+            need_read = (
+                self._dirty("gold_bundle", bundle, thresh=2.2)
+                or pill_side != self._cache.get("_last_pill_side")
+                or self._cache.get("_last_gold_flagged", False)
+                or "blue_gold" not in self._cache
+                or "red_gold" not in self._cache
+            )
+            if need_read:
+                prev_bg = self._cache.get("blue_gold")
+                prev_rg = self._cache.get("red_gold")
+                bg_r = self.reader.parse_team_gold_k(bg_crop, thresh=165)
+                rg_r = self.reader.parse_team_gold_k(rg_crop, thresh=165)
+                active_pill_crop = b_pill if pill_side == "blue" else (r_pill if pill_side == "red" else None)
+                pill_r = self.reader.parse_gold_pill_k(active_pill_crop, thresh=145) if active_pill_crop is not None else None
+                sign = 1.0 if pill_side == "blue" else (-1.0 if pill_side == "red" else 0.0)
+                pill_val = round(sign * pill_r.val, 2) if (pill_r is not None and pill_r.val is not None) else None
+
+                pill_ok, mono_ok = _is_gold_consistent(bg_r.val, rg_r.val, pill_val, pill_side, prev_bg, prev_rg)
+                quality_ok = (
+                    bg_r.exact_format
+                    and rg_r.exact_format
+                    and bg_r.conf >= 0.76
+                    and rg_r.conf >= 0.76
+                    and bg_r.min_margin >= 0.04
+                    and rg_r.min_margin >= 0.04
+                    and (pill_side == "none" or (pill_r is not None and pill_r.exact_format and pill_r.conf >= 0.70))
+                )
+
+                chosen_bg = bg_r.val
+                chosen_rg = rg_r.val
+                chosen_pill = pill_val
+                second_attempt = False
+                needs_recheck = False
+
+                if not (pill_ok and mono_ok and quality_ok):
+                    # In-frame multi-threshold + top-2 digit candidate retry
+                    bg_cands: list[float] = list(bg_r.candidates)
+                    rg_cands: list[float] = list(rg_r.candidates)
+                    pill_cands: list[float | None] = ([pill_val] if pill_val is not None else [])
+                    if pill_r is not None:
+                        for c in pill_r.candidates:
+                            sc = round(sign * c, 2)
+                            if sc not in pill_cands:
+                                pill_cands.append(sc)
+                    for th in (150, 180):
+                        br2 = self.reader.parse_team_gold_k(bg_crop, thresh=th)
+                        rr2 = self.reader.parse_team_gold_k(rg_crop, thresh=th)
+                        for c in br2.candidates:
+                            if c not in bg_cands:
+                                bg_cands.append(c)
+                        for c in rr2.candidates:
+                            if c not in rg_cands:
+                                rg_cands.append(c)
+                    if active_pill_crop is not None:
+                        for pth in (130, 165):
+                            pr2 = self.reader.parse_gold_pill_k(active_pill_crop, thresh=pth)
+                            for c in pr2.candidates:
+                                sc = round(sign * c, 2)
+                                if sc not in pill_cands:
+                                    pill_cands.append(sc)
+                    if pill_side == "none":
+                        pill_cands = [None]
+                    elif not pill_cands:
+                        pill_cands = [None]
+
+                    best_triple: tuple[float, float, float | None] | None = None
+                    best_cost = 1e9
+                    for cb in bg_cands:
+                        for cr in rg_cands:
+                            for cp in pill_cands:
+                                p_ok, m_ok = _is_gold_consistent(cb, cr, cp, pill_side, prev_bg, prev_rg)
+                                if p_ok and m_ok:
+                                    p_err = abs((cb - cr) - cp) if cp is not None else 0.0
+                                    d_err = (
+                                        (max(0.0, cb - prev_bg) + max(0.0, cr - prev_rg))
+                                        if (prev_bg is not None and prev_rg is not None)
+                                        else 0.0
+                                    )
+                                    cost = p_err * 10.0 + d_err * 0.5
+                                    if cost < best_cost:
+                                        best_cost = cost
+                                        best_triple = (cb, cr, cp)
+
+                    if best_triple is not None:
+                        chosen_bg, chosen_rg, chosen_pill = best_triple
+                        second_attempt = True
+                        # Still let Stage 2 double-check if first frame had conflict or primary read was very noisy
+                        needs_recheck = (prev_bg is None and not (pill_ok and quality_ok)) or (
+                            not (bg_r.conf >= 0.65 and rg_r.conf >= 0.65)
+                        )
+                    else:
+                        needs_recheck = True
+                        # Never let wild jumps (>4.0K) or big drops (<-0.5K) poison the Stage-1 cache
+                        if prev_bg is not None and (chosen_bg is None or chosen_bg - prev_bg > 4.0 or chosen_bg - prev_bg < -0.5):
+                            chosen_bg = prev_bg
+                        if prev_rg is not None and (chosen_rg is None or chosen_rg - prev_rg > 4.0 or chosen_rg - prev_rg < -0.5):
+                            chosen_rg = prev_rg
+
+                self._cache["blue_gold"] = chosen_bg
+                self._cache["red_gold"] = chosen_rg
+                self._cache["pill_diff"] = chosen_pill
+                self._cache["_last_pill_side"] = pill_side
+                self._cache["_last_gold_flagged"] = needs_recheck
+                self._cache["_last_gold_second_attempt"] = second_attempt
+
+            bg = self._cache.get("blue_gold")
+            rg = self._cache.get("red_gold")
+            pill_diff = self._cache.get("pill_diff")
+            flagged = bool(self._cache.get("_last_gold_flagged", False))
+            out["blue_gold_k"] = bg
+            out["red_gold_k"] = rg
+            out["gold_diff_k"] = round(bg - rg, 2) if (bg is not None and rg is not None) else pill_diff
+            out["gold_diff_pill_k"] = pill_diff
+            out["gold_occluded"] = False
+            out["gold_second_attempt"] = bool(self._cache.get("_last_gold_second_attempt", False))
+            out["gold_check_ok"] = not flagged
+            out["_gold_needs_recheck"] = flagged
+            out["_gold_pill_side"] = pill_side
 
         # 4. Dragons taken & types (blue & red, up to 4 each)
         for side, slots in (("blue", BLUE_DRAGON_SLOTS), ("red", RED_DRAGON_SLOTS)):

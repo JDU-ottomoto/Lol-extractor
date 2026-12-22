@@ -23,18 +23,44 @@ TOP_LEFT_STRIP = (6, 8, 236, 62)  # x0, y0, x1, y1
 TOP_CENTER_BAR = (515, 8, 1405, 106)
 
 TOP_ROIS: dict[str, tuple[int, int, int, int]] = {
-    "blue_towers": (738, 16, 774, 56),
-    "blue_gold": (804, 16, 876, 55),
+    "blue_towers": (740, 16, 780, 56),
+    "blue_gold": (806, 16, 890, 55),
     "blue_gold_diff": (804, 54, 876, 74),
-    "blue_kills": (900, 14, 944, 58),
-    "red_kills": (976, 14, 1020, 58),
-    "red_gold": (1042, 16, 1114, 55),
+    "blue_kills": (896, 14, 944, 58),
+    "red_kills": (976, 14, 1024, 58),
+    "red_gold": (1028, 16, 1112, 55),
     "red_gold_diff": (1042, 54, 1114, 74),
-    "red_towers": (1144, 16, 1180, 56),
+    "red_towers": (1140, 16, 1180, 56),
     "game_clock": (922, 74, 998, 104),
     "blue_grubs": (740, 74, 770, 102),
     "red_grubs": (1148, 74, 1178, 102),
 }
+
+TOP_GOLD_ANCHOR_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "blue_coin": (782, 31, 805, 51),
+    "red_coin": (1114, 31, 1137, 51),
+    "center_logo": (944, 18, 976, 54),
+}
+TOP_GOLD_STRIP = (780, 14, 1140, 76)  # 360x62 strip covering coins, team golds, and pills
+
+TOP_TOWER_ANCHOR_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "blue_tower_icon": (716, 26, 738, 54),
+    "red_tower_icon": (1182, 26, 1204, 54),
+}
+TOP_TOWER_LEFT_STRIP = (714, 14, 780, 58)   # 66x44 covering blue turret icon + blue_towers
+TOP_TOWER_RIGHT_STRIP = (1140, 14, 1206, 58)  # 66x44 covering red_towers + red turret icon
+
+TOP_KILLS_STRIP = (896, 14, 1024, 58)  # 128x44 strip covering blue_kills, center_logo, red_kills
+
+# Top-right kill-feed band stack (verified on Worlds 2026 1920x1080 Games 1-4)
+KILLFEED_ROW_Y0 = 144
+KILLFEED_ROW_PITCH = 44
+KILLFEED_MAX_ROWS = 5
+KILLFEED_STRIPE_X = (1914, 1920)
+KILLFEED_VICTIM_X = (1874, 1909)   # 35x35 victim icon, dy = +3..+38
+KILLFEED_SWORDS_X = (1844, 1868)   # white crossed swords, dy = +8..+34
+KILLFEED_KILLER_X = (1802, 1837)   # 35x35 killer icon, dy = +3..+38
+KILLFEED_ASSIST_XS = (1767, 1733, 1699, 1665)  # four 25x25 assist slots R-to-L, dy = +11..+36
 
 # Dragon slots along bottom row of top scoreboard (up to 4 per team, y=75..101).
 # Blue dragons fill right-to-left from clock; Red dragons fill left-to-right from clock.
