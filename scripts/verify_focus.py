@@ -204,7 +204,7 @@ def main() -> None:
         (1, 2200.0, "G1 LeeSin Energy", lambda r: r.get("selected_champ") == "LeeSin" and r.get("selected_res_type") == "energy" and r.get("selected_level") == 15),
         (1, 2760.0, "G1 Locke Lv18+FlashCD", lambda r: r.get("selected_champ") == "Locke" and r.get("selected_level") == 18),
         (2, 3600.0, "G2 Naafiri Stacks2+CD", lambda r: r.get("selected_champ") == "Naafiri" and r.get("selected_res_type") == "mana" and r.get("selected_passive_stacks") == 2),
-        (2, 4850.0, "G2 Gnar Lv15 Rage->other", lambda r: r.get("selected_champ") == "Gnar" and r.get("selected_level") == 15 and r.get("selected_res_type") == "other" and r.get("selected_res_cur") is None),
+        (2, 4850.0, "G2 Gnar Lv15 Rage 0/100", lambda r: r.get("selected_champ") == "Gnar" and r.get("selected_level") == 15 and r.get("selected_res_type") == "rage" and r.get("selected_res_cur") == 0 and r.get("selected_res_max") == 100),
         (2, 5600.0, "G2 GEN Popup Reject", lambda r: not r.get("focus_visible") and r.get("selected_champ") is None),
         (3, 7900.0, "G3 Ambessa Energy", lambda r: r.get("selected_champ") == "Ambessa" and r.get("selected_res_type") == "energy" and r.get("selected_level") == 10),
         (3, 8400.0, "G3 Vi E2+Smite1", lambda r: r.get("selected_champ") == "Vi" and r.get("selected_level") == 13 and r.get("selected_e_stacks") == 2 and r.get("selected_summ2_stacks") == 1),

@@ -182,6 +182,8 @@ BOT_LEFT_SPELL_RANKS: dict[str, tuple[int, int, int, int]] = {
 # Zone 3: Bottom-Center 10 Players (Standard Scoreboard & Teamfight Strip)
 # ---------------------------------------------------------------------------
 BOT_CENTER_CROP = (455, 785, 1465, 1080)  # 1010 x 295 (used in 60fps ffmpeg pipe!)
+BOT_CENTER_BLUE_GEAR = (464, 820, 708, 1080)  # 244 x 260 compact Stage-2 gear/summ strip
+BOT_CENTER_RED_GEAR = (1212, 820, 1456, 1080)  # 244 x 260 compact Stage-2 gear/summ strip
 
 STD_ROW_Y0 = 820
 STD_ROW_PITCH = 52
@@ -192,6 +194,10 @@ class StdPlayerBoxes:
     side: str
     slot: int
     vision: tuple[int, int, int, int]
+    trinket: tuple[int, int, int, int]
+    items: tuple[tuple[int, int, int, int], ...]  # 6 slots ordered inner -> outer
+    rune_keystone: tuple[int, int, int, int]
+    rune_secondary: tuple[int, int, int, int]
     quest_slot: tuple[int, int, int, int]
     summ1: tuple[int, int, int, int]
     summ2: tuple[int, int, int, int]
@@ -212,7 +218,18 @@ def get_std_player_boxes(side: str, slot: int) -> StdPlayerBoxes:
             side="blue",
             slot=slot,
             vision=(460, y + 1, 498, y + 22),
-            quest_slot=(648, y + 22, 676, y + 48),
+            trinket=(468, y + 15, 492, y + 39),
+            items=(
+                (624, y + 15, 648, y + 39),
+                (598, y + 15, 622, y + 39),
+                (572, y + 15, 596, y + 39),
+                (546, y + 15, 570, y + 39),
+                (520, y + 15, 544, y + 39),
+                (494, y + 15, 518, y + 39),
+            ),
+            rune_keystone=(653, y + 8, 673, y + 28),
+            rune_secondary=(654, y + 27, 672, y + 45),
+            quest_slot=(651, y + 24, 675, y + 48),
             summ1=(679, y + 2, 704, y + 25),
             summ2=(679, y + 26, 704, y + 49),
             portrait=(709, y + 3, 754, y + 48),
@@ -228,7 +245,18 @@ def get_std_player_boxes(side: str, slot: int) -> StdPlayerBoxes:
         side="red",
         slot=slot,
         vision=(1418, y + 1, 1456, y + 22),
-        quest_slot=(1242, y + 22, 1270, y + 48),
+        trinket=(1428, y + 15, 1452, y + 39),
+        items=(
+            (1272, y + 15, 1296, y + 39),
+            (1298, y + 15, 1322, y + 39),
+            (1324, y + 15, 1348, y + 39),
+            (1350, y + 15, 1374, y + 39),
+            (1376, y + 15, 1400, y + 39),
+            (1402, y + 15, 1426, y + 39),
+        ),
+        rune_keystone=(1247, y + 8, 1267, y + 28),
+        rune_secondary=(1248, y + 27, 1266, y + 45),
+        quest_slot=(1245, y + 24, 1269, y + 48),
         summ1=(1214, y + 2, 1239, y + 25),
         summ2=(1214, y + 26, 1239, y + 49),
         portrait=(1164, y + 3, 1209, y + 48),
@@ -348,29 +376,142 @@ LANE_POLYLINES: dict[str, list[tuple[float, float]]] = {
 # HUD Mode Classifier & Dynamic Minimap Rect Detector
 # ---------------------------------------------------------------------------
 
+from pathlib import Path
+
+_CENTER_LOGO_GRAY_CACHE: np.ndarray | None = None
+_CENTER_LOGO_LOADED = False
+
+
+def _get_center_logo_gray() -> np.ndarray | None:
+    global _CENTER_LOGO_GRAY_CACHE, _CENTER_LOGO_LOADED
+    if not _CENTER_LOGO_LOADED:
+        _CENTER_LOGO_LOADED = True
+        anc_p = Path(__file__).resolve().parent.parent / "profiles" / "worlds_2026_ingame" / "top_gold_anchors.npz"
+        if anc_p.exists():
+            try:
+                with np.load(str(anc_p)) as data:
+                    if "center_logo" in data.files:
+                        tpl = data["center_logo"]
+                        _CENTER_LOGO_GRAY_CACHE = cv2.cvtColor(tpl, cv2.COLOR_BGR2GRAY) if tpl.ndim == 3 else tpl.copy()
+            except Exception:
+                _CENTER_LOGO_GRAY_CACHE = None
+    return _CENTER_LOGO_GRAY_CACHE
+
+
+def count_std_hp_tracks(bot_crop: np.ndarray) -> int:
+    """Count how many of the 10 standard scoreboard HP bar tracks are structurally present."""
+    bx0, by0 = BOT_CENTER_CROP[0], BOT_CENTER_CROP[1]
+    hits = 0
+    for side in ("blue", "red"):
+        for slot in range(5):
+            x0, y0, x1, y1 = get_std_player_boxes(side, slot).hp_bar
+            crop = bot_crop[y0 - by0:y1 - by0, x0 - bx0:x1 - bx0]
+            if crop.size == 0:
+                continue
+            hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+            if float(((hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 95) & (hsv[:, :, 1] >= 60) & (hsv[:, :, 2] >= 25)).mean()) >= 0.45:
+                hits += 1
+    return hits
+
+
+def count_std_xp_tracks(bot_crop: np.ndarray) -> int:
+    """Count how many of the 10 standard scoreboard XP bar tracks are structurally present."""
+    bx0, by0 = BOT_CENTER_CROP[0], BOT_CENTER_CROP[1]
+    hits = 0
+    for side in ("blue", "red"):
+        for slot in range(5):
+            x0, y0, x1, y1 = get_std_player_boxes(side, slot).xp_bar
+            crop = bot_crop[y0 - by0:y1 - by0, x0 - bx0:x1 - bx0]
+            if crop.size == 0:
+                continue
+            hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+            if float(((hsv[:, :, 0] >= 120) & (hsv[:, :, 0] <= 172) & (hsv[:, :, 1] >= 40) & (hsv[:, :, 2] >= 22)).mean()) >= 0.45:
+                hits += 1
+    return hits
+
+
+def count_tf_hp_tracks(bot_crop: np.ndarray) -> int:
+    """Count how many of the 10 teamfight strip HP bar tracks are structurally present."""
+    bx0, by0 = BOT_CENTER_CROP[0], BOT_CENTER_CROP[1]
+    hits = 0
+    for side in ("blue", "red"):
+        for slot in range(5):
+            x0, y0, x1, y1 = get_tf_player_boxes(side, slot).hp_bar
+            crop = bot_crop[y0 - by0:y1 - by0, x0 - bx0:x1 - bx0]
+            if crop.size == 0:
+                continue
+            hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+            if float(((hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 95) & (hsv[:, :, 1] >= 60) & (hsv[:, :, 2] >= 25)).mean()) >= 0.45:
+                hits += 1
+    return hits
+
+
+def count_tf_xp_tracks(bot_crop: np.ndarray) -> int:
+    """Count how many of the 10 teamfight strip XP bar tracks are structurally present."""
+    bx0, by0 = BOT_CENTER_CROP[0], BOT_CENTER_CROP[1]
+    hits = 0
+    for side in ("blue", "red"):
+        for slot in range(5):
+            x0, y0, x1, y1 = get_tf_player_boxes(side, slot).xp_bar
+            crop = bot_crop[y0 - by0:y1 - by0, x0 - bx0:x1 - bx0]
+            if crop.size == 0:
+                continue
+            hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+            if float(((hsv[:, :, 0] >= 120) & (hsv[:, :, 0] <= 172) & (hsv[:, :, 1] >= 40) & (hsv[:, :, 2] >= 22)).mean()) >= 0.35:
+                hits += 1
+    return hits
+
+
+def is_z3_std_visible(bot_crop: np.ndarray) -> bool:
+    """Verify the 10-player standard scoreboard is actually visible (rejects TF strips, replays, damage graph, EOG cams)."""
+    if bot_crop.size == 0 or bot_crop.shape[0] < 290 or bot_crop.shape[1] < 1000:
+        return False
+    # Verified on Worlds 2026 G1-G4: real STD has std_xp=10/10 & std_hp=10/10;
+    # ALL non-STD overlays (TF over dark river, replays, banners, AWS dmg graph, EOG cams) have std_xp <= 1!
+    return count_std_xp_tracks(bot_crop) >= 4 and count_std_hp_tracks(bot_crop) >= 3
+
+
 def classify_hud_mode(frame: np.ndarray) -> str:
-    """Classify full 1920x1080 frame into standard / teamfight / replay / unknown (<0.1ms)."""
+    """Classify full 1920x1080 frame into standard / teamfight / replay / unknown (<0.3ms)."""
     # 1. Check top-center scoreboard dark bar presence (absent in replays / cutscenes!).
     tc = frame[12:66, 540:1380]
     tc_gray = cv2.cvtColor(tc, cv2.COLOR_BGR2GRAY)
+    tl_bright = float((cv2.cvtColor(frame[10:64, 0:260], cv2.COLOR_BGR2GRAY) > 190).mean())
     if float((tc_gray < 42).mean()) < 0.50:
-        # Confirm REPLAY badge or cutscene
-        tl = frame[10:64, 0:260]
-        if float((cv2.cvtColor(tl, cv2.COLOR_BGR2GRAY) > 190).mean()) > 0.06:
+        if tl_bright > 0.06:
             return HUD_MODE_REPLAY
         return HUD_MODE_UNKNOWN
+
+    # 2. Catch replays rendered over dark shadows where tc_dark >= 0.50 but center logo is absent!
+    logo_g = _get_center_logo_gray()
+    if logo_g is not None:
+        lx0, ly0, lx1, ly1 = TOP_GOLD_ANCHOR_ROIS["center_logo"]
+        lg = cv2.cvtColor(frame[ly0:ly1, lx0:lx1], cv2.COLOR_BGR2GRAY)
+        if lg.shape == logo_g.shape:
+            ncc = float(cv2.matchTemplate(lg, logo_g, cv2.TM_CCOEFF_NORMED)[0, 0])
+            if np.isfinite(ncc) and ncc < 0.50 and tl_bright > 0.12:
+                return HUD_MODE_REPLAY
 
     return classify_bottom_mode(frame[785:1080, 455:1465])
 
 
 def classify_bottom_mode(bot_crop: np.ndarray) -> str:
     """Classify cropped bottom-center HUD (1010x295 starting at x=455, y=785) into standard vs teamfight."""
-    # Standard scoreboard has a solid dark panel covering the upper half of bot_crop (y_abs=820..920 -> rel 35..135)
-    # including BOTH the center gold-diff column (rel x=472..536) AND the blue/red item columns (rel x=40..215).
-    # In Teamfight mode, y_abs=820..910 is open Summoner's Rift gameplay terrain!
+    # Structural track checks first: separates STD (std_xp=10/10), dark-river TF (std_xp<=1, tf>=6), and overlays!
+    if bot_crop.shape[0] >= 290 and bot_crop.shape[1] >= 1000:
+        std_xp = count_std_xp_tracks(bot_crop)
+        std_hp = count_std_hp_tracks(bot_crop)
+        if std_xp >= 4 and std_hp >= 3:
+            return HUD_MODE_STANDARD
+        tf_hp = count_tf_hp_tracks(bot_crop)
+        tf_xp = count_tf_xp_tracks(bot_crop)
+        if tf_hp >= 4 or (tf_hp + tf_xp) >= 6:
+            return HUD_MODE_TEAMFIGHT
+
+    # Fallback keeps Top HUD / Gold / Baron / Kills / Towers / Focus / Minimap live during
+    # bottom-center overlays (AWS Damage Graph, End-of-Game 5x cams); Zone 3 checks is_z3_std_visible().
     upper_center = bot_crop[40:120, 474:534]
     dark_center = float((cv2.cvtColor(upper_center, cv2.COLOR_BGR2GRAY) < 48).mean())
-    # Also check dark background strip along upper-left item rows (rel y=36..110, x=45..210)
     upper_items = bot_crop[36:110, 45:210]
     dark_items = float((cv2.cvtColor(upper_items, cv2.COLOR_BGR2GRAY) < 55).mean())
 
@@ -379,8 +520,6 @@ def classify_bottom_mode(bot_crop: np.ndarray) -> str:
     if dark_center > 0.58:
         return HUD_MODE_STANDARD
 
-    # Teamfight strip has 10 horizontal card frames along rel y=248..275 (abs 1033..1060)
-    # and open terrain above rel y=120!
     tf_strip = bot_crop[248:275, 40:970]
     if float((cv2.cvtColor(tf_strip, cv2.COLOR_BGR2GRAY) < 42).mean()) > 0.45:
         return HUD_MODE_TEAMFIGHT

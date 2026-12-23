@@ -168,21 +168,105 @@ def measure_focus_hp_fill(crop: np.ndarray) -> tuple[float, bool]:
     return round(float((green_cols[-1] + 1) / inner.shape[1]), 4), has_shield
 
 
-def measure_focus_resource_fill(crop: np.ndarray, res_type: str) -> float:
-    """Measure blue Mana or yellow Energy horizontal fill ratio [0, 1]."""
-    if crop.size == 0 or res_type not in ("mana", "energy"):
-        return 0.0
+def normalize_partype(raw_partype: str) -> str:
+    """Map Data Dragon champion partype string to canonical resource family."""
+    pt = str(raw_partype or "").strip().lower()
+    if pt == "mana":
+        return "mana"
+    if pt == "energy":
+        return "energy"
+    if pt in ("rage", "fury", "heat", "ferocity", "blood well", "crimson rush", "courage", "grit"):
+        return "rage"
+    if pt in ("flow", "shield"):
+        return "flow"
+    if pt in ("", "none"):
+        return "none"
+    return "other"
+
+
+def load_champ_resource_types(dd_dir: Path, roster_champ_ids: list[str]) -> dict[str, str]:
+    """Load canonical resource type per champion ID from Data Dragon championFull.json (fallback champion.json)."""
+    out: dict[str, str] = {}
+    data: dict[str, Any] = {}
+    for fn in ("championFull.json", "champion.json"):
+        p = dd_dir / fn
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8")).get("data", {})
+                if data:
+                    break
+            except Exception:
+                continue
+    for cid in roster_champ_ids:
+        cinfo = data.get(cid) or {}
+        out[cid] = normalize_partype(str(cinfo.get("partype") or ""))
+    return out
+
+
+def measure_focus_resource_fill(crop: np.ndarray, res_type: str) -> tuple[float, str]:
+    """Measure Zone 2 Focus HUD resource fill ratio [0, 1] and dominant fill color name."""
+    if res_type in ("none", "other"):
+        return 0.0, "none"
+    if crop.size == 0 or res_type not in ("mana", "energy", "rage", "flow"):
+        return 0.0, "none"
     inner = crop[:, 2:-2] if crop.shape[1] > 6 else crop
     hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
     h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
     if res_type == "mana":
-        mask = (h >= 94) & (h <= 128) & (s > 85) & (v > 75)
-    else:
+        mask = (h >= 94) & (h <= 128) & (s > 85) & (v > 95)
+        cols = np.where(mask.mean(axis=0) > 0.22)[0]
+        if len(cols) == 0:
+            return 0.0, "blue"
+        return round(float((cols[-1] + 1) / inner.shape[1]), 4), "blue"
+    if res_type == "energy":
         mask = (h >= 18) & (h <= 38) & (s > 95) & (v > 110)
-    cols = np.where(mask.mean(axis=0) > 0.22)[0]
+        cols = np.where(mask.mean(axis=0) > 0.22)[0]
+        if len(cols) == 0:
+            return 0.0, "yellow"
+        return round(float((cols[-1] + 1) / inner.shape[1]), 4), "yellow"
+
+    # For rage/flow, white fill can collide with centered white 'cur / max' digits!
+    # Sample top/bottom border bands where numeric text does not sit.
+    ih = inner.shape[0]
+    if ih >= 10:
+        row_mask = np.zeros(ih, dtype=bool)
+        row_mask[1:4] = True
+        row_mask[max(4, ih - 4):ih - 1] = True
+    else:
+        row_mask = np.ones(ih, dtype=bool)
+    hb, sb, vb = h[row_mask, :], s[row_mask, :], v[row_mask, :]
+    white = (sb <= 65) & (vb >= 165)
+    if res_type == "flow":
+        cols = np.where(white.mean(axis=0) >= 0.45)[0]
+        if len(cols) == 0:
+            return 0.0, "none"
+        pct = round(float((cols[-1] + 1) / inner.shape[1]), 4)
+        return pct, ("white" if pct > 0.02 else "none")
+
+    # rage / fury / heat / ferocity / etc.
+    yellow = (hb >= 18) & (hb <= 38) & (sb >= 95) & (vb >= 110)
+    red = ((hb <= 18) | (hb >= 164)) & (sb >= 100) & (vb >= 110)
+    on = white | yellow | red
+    cols = np.where(on.mean(axis=0) >= 0.45)[0]
     if len(cols) == 0:
-        return 0.0
-    return round(float((cols[-1] + 1) / inner.shape[1]), 4)
+        return 0.0, "none"
+    last_col = int(cols[-1])
+    pct = round(float((last_col + 1) / inner.shape[1]), 4)
+    if pct <= 0.02:
+        return 0.0, "none"
+    # Dominant color inside filled border strip
+    total_on = int(on[:, :last_col + 1].sum())
+    if total_on <= 0:
+        return pct, "white"
+    red_frac = float(red[:, :last_col + 1].sum()) / total_on
+    yel_frac = float(yellow[:, :last_col + 1].sum()) / total_on
+    if red_frac >= 0.25:
+        rcol = "red"
+    elif yel_frac >= 0.25:
+        rcol = "yellow"
+    else:
+        rcol = "white"
+    return pct, rcol
 
 
 def measure_focus_xp_fill(crop: np.ndarray) -> float:
@@ -297,21 +381,14 @@ class BottomLeftZoneExtractor:
         # 3) Summoner spell templates (standard + Unleashed Teleport check if present)
         self.summ_ids, self.summ_bgrs, self.summ_grays = load_summoner_templates(dd_dir, size=28)
 
-        # 4) Data Dragon champion partype (mana / energy / other) & lower-center spell reference HSV
-        self.champ_partype: dict[str, str] = {}
+        # 4) Data Dragon champion partype (mana / energy / rage / flow / none / other) & lower-center spell reference HSV
+        self.champ_partype: dict[str, str] = load_champ_resource_types(dd_dir, roster_champ_ids)
         self.spell_ref_stats: dict[tuple[str, str], tuple[float, float]] = {}
         full_p = dd_dir / "championFull.json"
         if full_p.exists():
             full_data = json.loads(full_p.read_text(encoding="utf-8"))["data"]
             for cid in roster_champ_ids:
                 cinfo = full_data.get(cid) or {}
-                pt_raw = str(cinfo.get("partype") or "").strip().lower()
-                if pt_raw == "mana":
-                    self.champ_partype[cid] = "mana"
-                elif pt_raw == "energy":
-                    self.champ_partype[cid] = "energy"
-                else:
-                    self.champ_partype[cid] = "other"
 
                 p_fn = ((cinfo.get("passive") or {}).get("image") or {}).get("full")
                 if p_fn and (dd_dir / "passives" / p_fn).exists():
@@ -520,20 +597,25 @@ class BottomLeftZoneExtractor:
         if hp_s2:
             needs_s2 = True
 
-        # Resource Bar (Data Dragon partype: mana / energy / other)
+        # Resource Bar (Data Dragon partype: mana / energy / rage / flow / none / other)
         res_type = self.champ_partype.get(cid, "other")
         res_cur: int | None = None
         res_max: int | None = None
         res_pct: float | None = None
         res_bar_pct: float | None = None
-        if res_type in ("mana", "energy"):
+        res_color: str = "none"
+        if res_type == "none":
+            res_pct = 0.0
+            res_bar_pct = 0.0
+            res_color = "none"
+        elif res_type in ("mana", "energy", "rage", "flow"):
             res_crop = self._crop(frame, BOT_LEFT_ROIS["resource_bar"])
             hit, cached_res = self._roi_lookup("resource_bar", res_crop, mean_thresh=0.6, tag=res_type)
             if hit:
-                res_cur, res_max, res_pct, res_bar_pct, res_s2 = cached_res
+                res_cur, res_max, res_pct, res_bar_pct, res_color, res_s2 = cached_res
             else:
-                res_bar_pct = measure_focus_resource_fill(res_crop, res_type)
-                lo_m, hi_m = (100, 300) if res_type == "energy" else (50, 8000)
+                res_bar_pct, res_color = measure_focus_resource_fill(res_crop, res_type)
+                lo_m, hi_m = (50, 300) if res_type in ("energy", "rage", "flow") else (50, 8000)
                 res_rd = self.reader.parse_focus_fraction(res_crop, lo_max=lo_m, hi_max=hi_m, is_hp=False)
                 res_cur, res_max, res_ok = _select_best_frac_candidate(
                     res_rd.cur, res_rd.mx, res_rd.cur_cands, res_rd.mx_cands,
@@ -541,7 +623,7 @@ class BottomLeftZoneExtractor:
                 )
                 res_s2 = (not res_ok or res_rd.conf < 0.65 or res_rd.min_margin < 0.06)
                 res_pct = round(float(res_cur) / float(res_max), 4) if (res_cur is not None and res_max) else res_bar_pct
-                self._roi_store("resource_bar", res_crop, (res_cur, res_max, res_pct, res_bar_pct, res_s2), tag=res_type)
+                self._roi_store("resource_bar", res_crop, (res_cur, res_max, res_pct, res_bar_pct, res_color, res_s2), tag=res_type)
             if res_s2:
                 needs_s2 = True
 
@@ -591,6 +673,7 @@ class BottomLeftZoneExtractor:
             "selected_hp_max": hp_max,
             "selected_hp_pct": hp_pct,
             "selected_res_type": res_type,
+            "selected_res_color": res_color,
             "selected_res_cur": res_cur,
             "selected_res_max": res_max,
             "selected_res_pct": res_pct,

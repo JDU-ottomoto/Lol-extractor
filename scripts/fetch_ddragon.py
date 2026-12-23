@@ -66,7 +66,9 @@ def main() -> None:
     summoners_dir = base_dir / "summoners"
     spells_dir = base_dir / "spells"
     passives_dir = base_dir / "passives"
-    for d in (icons_dir, loading_dir, splash_dir, summoners_dir, spells_dir, passives_dir):
+    items_dir = base_dir / "items"
+    runes_dir = base_dir / "runes"
+    for d in (icons_dir, loading_dir, splash_dir, summoners_dir, spells_dir, passives_dir, items_dir, runes_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     print(f"Fetching Data Dragon {version} -> {base_dir}")
@@ -91,11 +93,27 @@ def main() -> None:
         r.raise_for_status()
         summ_json_path.write_text(r.text, encoding="utf-8")
 
+    item_json_path = base_dir / "item.json"
+    if not item_json_path.exists():
+        url = f"https://ddragon.leagueoflegends.com/cdn/{version}/data/en_US/item.json"
+        r = requests.get(url, timeout=30)
+        r.raise_for_status()
+        item_json_path.write_text(r.text, encoding="utf-8")
+
+    runes_json_path = base_dir / "runesReforged.json"
+    if not runes_json_path.exists():
+        url = f"https://ddragon.leagueoflegends.com/cdn/{version}/data/en_US/runesReforged.json"
+        r = requests.get(url, timeout=30)
+        r.raise_for_status()
+        runes_json_path.write_text(r.text, encoding="utf-8")
+
     data = json.loads(champ_json_path.read_text(encoding="utf-8"))
     champs: dict[str, dict] = data["data"]
     full_champs: dict[str, dict] = json.loads(champ_full_path.read_text(encoding="utf-8"))["data"]
     summoners: dict[str, dict] = json.loads(summ_json_path.read_text(encoding="utf-8"))["data"]
-    print(f"Champions in {version}: {len(champs)} | Summoners: {len(summoners)}")
+    items_data: dict[str, dict] = json.loads(item_json_path.read_text(encoding="utf-8"))["data"]
+    runes_data: list[dict] = json.loads(runes_json_path.read_text(encoding="utf-8"))
+    print(f"Champions in {version}: {len(champs)} | Summoners: {len(summoners)} | Items: {len(items_data)} | Rune Trees: {len(runes_data)}")
 
     tasks: list[tuple[str, Path]] = []
     seen_spells: set[str] = set()
@@ -137,6 +155,36 @@ def main() -> None:
                 f"https://ddragon.leagueoflegends.com/cdn/{version}/img/spell/{fn}",
                 summoners_dir / f"{sid}.png",
             ))
+
+    seen_items: set[str] = set()
+    for iid, iinfo in items_data.items():
+        fn = (iinfo.get("image") or {}).get("full")
+        if fn and fn not in seen_items:
+            seen_items.add(fn)
+            tasks.append((
+                f"https://ddragon.leagueoflegends.com/cdn/{version}/img/item/{fn}",
+                items_dir / fn,
+            ))
+
+    seen_runes: set[str] = set()
+    for tree in runes_data:
+        t_icon = tree.get("icon")
+        if t_icon and t_icon not in seen_runes:
+            seen_runes.add(t_icon)
+            tasks.append((
+                f"https://ddragon.leagueoflegends.com/cdn/img/{t_icon}",
+                runes_dir / t_icon,
+            ))
+        slots = tree.get("slots") or []
+        if slots:
+            for r_obj in (slots[0].get("runes") or []):
+                r_icon = r_obj.get("icon")
+                if r_icon and r_icon not in seen_runes:
+                    seen_runes.add(r_icon)
+                    tasks.append((
+                        f"https://ddragon.leagueoflegends.com/cdn/img/{r_icon}",
+                        runes_dir / r_icon,
+                    ))
 
     session = requests.Session()
     downloaded = 0

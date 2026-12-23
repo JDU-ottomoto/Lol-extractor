@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import re
 import subprocess
 from pathlib import Path
@@ -263,12 +264,24 @@ def _run_ocr_for_indices(
     ch1_data: dict[int, tuple[str, float | None, list[float], float | None, list[float], float | None]] = {}
     queried = 0
 
+    # Prefetch any uncached strips in parallel (keeps NVDEC/CPU contention modest)
+    missing_idxs = [idx for idx in target_indices if idx not in crop_cache]
+    prefetched: dict[int, np.ndarray | None] = {}
+    if len(missing_idxs) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = {ex.submit(_grab_strip_ffmpeg, video_path, float(rows[i]["t_sec"])): i for i in missing_idxs}
+            for fut, i in futs.items():
+                prefetched[i] = fut.result()
+    elif len(missing_idxs) == 1:
+        i = missing_idxs[0]
+        prefetched[i] = _grab_strip_ffmpeg(video_path, float(rows[i]["t_sec"]))
+
     for idx in target_indices:
         if idx in crop_cache:
             arr = np.frombuffer(crop_cache[idx], dtype=np.uint8)
             strip = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         else:
-            strip = _grab_strip_ffmpeg(video_path, float(rows[idx]["t_sec"]))
+            strip = prefetched.get(idx)
         if strip is None or strip.size == 0:
             continue
 

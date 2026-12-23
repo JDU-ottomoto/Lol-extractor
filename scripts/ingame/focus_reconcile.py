@@ -20,6 +20,7 @@ from .zone_bottom_left import (
     FOCUS_SLOT_KEYS,
     FOCUS_SUMM_KEYS,
     _select_best_frac_candidate,
+    load_champ_resource_types,
     measure_focus_hp_fill,
     measure_focus_resource_fill,
 )
@@ -43,6 +44,7 @@ ALL_SELECTED_COLS: tuple[str, ...] = (
     "selected_hp_max",
     "selected_hp_pct",
     "selected_res_type",
+    "selected_res_color",
     "selected_res_cur",
     "selected_res_max",
     "selected_res_pct",
@@ -124,23 +126,7 @@ def _clear_selected_fields(row: dict[str, Any], is_live_mode: bool) -> None:
 
 
 def _load_champ_partypes(dd_dir: Path, roster_champ_ids: list[str]) -> dict[str, str]:
-    out: dict[str, str] = {}
-    full_p = dd_dir / "championFull.json"
-    if not full_p.exists():
-        return out
-    try:
-        full_data = json.loads(full_p.read_text(encoding="utf-8"))["data"]
-    except Exception:
-        return out
-    for cid in roster_champ_ids:
-        pt = str((full_data.get(cid) or {}).get("partype") or "").strip().lower()
-        if pt == "mana":
-            out[cid] = "mana"
-        elif pt == "energy":
-            out[cid] = "energy"
-        else:
-            out[cid] = "other"
-    return out
+    return load_champ_resource_types(dd_dir, roster_champ_ids)
 
 
 def _repair_isolated_in_segment(
@@ -281,7 +267,7 @@ def _stage2_verify_frames(
                     need = True
                 elif r.get("selected_hp_cur") is None or r.get("selected_hp_max") is None:
                     need = True
-                elif r.get("selected_res_type") in ("mana", "energy") and (r.get("selected_res_cur") is None or r.get("selected_res_max") is None):
+                elif r.get("selected_res_type") in ("mana", "energy", "rage", "flow") and (r.get("selected_res_cur") is None or r.get("selected_res_max") is None):
                     need = True
                 elif any(r.get(f"selected_{sk}") is None for sk in STAT_KEYS):
                     need = True
@@ -355,11 +341,12 @@ def _stage2_verify_frames(
                     improved_here = True
                     break
 
-        # 3) Shift-aligned retry for missing Resource fraction (mana/energy)
-        if res_type in ("mana", "energy") and (r.get("selected_res_cur") is None or r.get("selected_res_max") is None):
+        # 3) Shift-aligned retry for missing Resource fraction (mana/energy/rage/flow)
+        if res_type in ("mana", "energy", "rage", "flow") and (r.get("selected_res_cur") is None or r.get("selected_res_max") is None):
             rc0 = _crop_panel(strip, BOT_LEFT_ROIS["resource_bar"])
-            res_bar_pct = measure_focus_resource_fill(rc0, res_type)
-            lo_m, hi_m = (100, 300) if res_type == "energy" else (50, 8000)
+            res_bar_pct, res_bar_col = measure_focus_resource_fill(rc0, res_type)
+            r["selected_res_color"] = res_bar_col
+            lo_m, hi_m = (50, 300) if res_type in ("energy", "rage", "flow") else (50, 8000)
             for dx, dy in ((0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)):
                 rrd = reader.parse_focus_fraction(_crop_panel(strip, BOT_LEFT_ROIS["resource_bar"], dx, dy), lo_max=lo_m, hi_max=hi_m, is_hp=False)
                 rc, rm, rok = _select_best_frac_candidate(rrd.cur, rrd.mx, rrd.cur_cands, rrd.mx_cands, res_bar_pct, lo_m, hi_m, allow_shield=False)
@@ -492,6 +479,12 @@ def reconcile_and_verify_focus(
                 r["selected_res_cur"] = None
                 r["selected_res_max"] = None
                 r["selected_res_pct"] = None
+                r["selected_res_color"] = "none"
+            elif pt == "none":
+                r["selected_res_cur"] = None
+                r["selected_res_max"] = None
+                r["selected_res_pct"] = 0.0
+                r["selected_res_color"] = "none"
 
     # Pass 1: Suppress isolated 1-frame portrait flickers (A, B, A within 0.25s with low conf on B)
     for i in range(1, len(rows) - 1):
@@ -509,6 +502,12 @@ def reconcile_and_verify_focus(
                     rc["selected_res_cur"] = None
                     rc["selected_res_max"] = None
                     rc["selected_res_pct"] = None
+                    rc["selected_res_color"] = "none"
+                elif pt == "none":
+                    rc["selected_res_cur"] = None
+                    rc["selected_res_max"] = None
+                    rc["selected_res_pct"] = 0.0
+                    rc["selected_res_color"] = "none"
 
     # Build continuous same-champion visible focus segments (dt <= 0.35s)
     vis_indices = [i for i, r in enumerate(rows) if r.get("focus_visible") and r.get("selected_champ") is not None]
@@ -626,7 +625,7 @@ def reconcile_and_verify_focus(
                     hc = hm
                     r["selected_hp_cur"] = hc
                 r["selected_hp_pct"] = round(float(hc) / float(hm), 4)
-            if r.get("selected_res_type") in ("mana", "energy"):
+            if r.get("selected_res_type") in ("mana", "energy", "rage", "flow"):
                 rc, rm = r.get("selected_res_cur"), r.get("selected_res_max")
                 if rc is not None and rm is not None and rm > 0:
                     if rc > rm:
@@ -678,9 +677,13 @@ def reconcile_and_verify_focus(
             if r.get("selected_res_cur") is not None or r.get("selected_res_max") is not None or r.get("selected_res_pct") is not None:
                 ok = False
                 res_mismatch += 1
-        elif rt in ("mana", "energy"):
+        elif rt == "none":
+            if r.get("selected_res_cur") is not None or r.get("selected_res_max") is not None:
+                ok = False
+                res_mismatch += 1
+        elif rt in ("mana", "energy", "rage", "flow"):
             rc, rm, rpct = r.get("selected_res_cur"), r.get("selected_res_max"), r.get("selected_res_pct")
-            lo_m, hi_m = (100, 300) if rt == "energy" else (50, 8000)
+            lo_m, hi_m = (50, 300) if rt in ("energy", "rage", "flow") else (50, 8000)
             if rpct is None or not (0.0 <= float(rpct) <= 1.0):
                 ok = False
             if rc is not None and rm is not None:
