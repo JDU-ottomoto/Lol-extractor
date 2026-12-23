@@ -169,6 +169,35 @@ class KillRead:
     candidates: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class FocusIntRead:
+    val: int | None
+    conf: float
+    min_margin: float
+    raw_txt: str
+    candidates: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class FocusFracRead:
+    cur: int | None
+    mx: int | None
+    conf: float
+    min_margin: float
+    raw_txt: str
+    cur_cands: tuple[int, ...]
+    mx_cands: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class ObjTimerRead:
+    sec: int | None
+    conf: float
+    min_margin: float
+    raw_txt: str
+    candidates: tuple[int, ...]
+
+
 def _parse_tower_str(s: str) -> int | None:
     """Strictly parse top-HUD tower count ('0'..'11')."""
     t = s.strip()
@@ -671,3 +700,638 @@ class DigitReader:
                 if b >= 50 and a <= b * 1.05:
                     return (min(a, b), b), 0.5 * (l_cf + r_cf)
         return None, 0.0
+
+    # --- Zone 2 (Bottom-Left Focus Panel) strictly-typed 2x parsers ---
+
+    def _expand_int_candidates(
+        self,
+        per_box_top2: list[list[tuple[str, float]]],
+        lo: int,
+        hi: int,
+        primary_val: int | None,
+        max_candidates: int = 6,
+    ) -> tuple[int, ...]:
+        out: list[int] = []
+        if primary_val is not None and lo <= primary_val <= hi:
+            out.append(primary_val)
+        if not per_box_top2:
+            return tuple(out)
+        amb: list[tuple[float, int]] = []
+        for idx, top2 in enumerate(per_box_top2):
+            if len(top2) >= 2:
+                margin = top2[0][1] - top2[1][1]
+                if margin < 0.16:
+                    amb.append((margin, idx))
+        amb.sort()
+        use_pos = {idx for _, idx in amb[:2]}
+        choices = [
+            [ch for ch, _ in top2[:2]] if idx in use_pos else [top2[0][0]]
+            for idx, top2 in enumerate(per_box_top2)
+        ]
+        for combo in product(*choices):
+            s = "".join(combo)
+            if s.isdigit():
+                v = int(s)
+                if lo <= v <= hi and v not in out:
+                    out.append(v)
+                    if len(out) >= max_candidates:
+                        break
+        return tuple(out)
+
+    def parse_focus_stat_int(
+        self,
+        bgr: np.ndarray,
+        lo: int = 0,
+        hi: int = 2500,
+        bank: str = "focus_stat",
+        thresh: int = 130,
+    ) -> FocusIntRead:
+        if bgr.size == 0:
+            return FocusIntRead(None, 0.0, 0.0, "", ())
+        up = cv2.resize(bgr, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        use_bank = bank if self.has_bank(bank) else "stat_tiny"
+        best = FocusIntRead(None, 0.0, 0.0, "", ())
+        best_score = -1.0
+        for th in (thresh, 110, 95, 150):
+            txt, conf, min_margin, per_box_top2 = self.read_text_with_candidates(
+                up, use_bank, allowed="0123456789", mode="white", thresh=th,
+                min_h=8, max_aspect_split=1.08, min_score=0.32,
+            )
+            val: int | None = None
+            if re.fullmatch(r"\d{1,4}", txt):
+                iv = int(txt)
+                if lo <= iv <= hi:
+                    val = iv
+            cands = self._expand_int_candidates(per_box_top2, lo, hi, val)
+            rd = FocusIntRead(val=val, conf=conf, min_margin=min_margin, raw_txt=txt, candidates=cands)
+            if val is not None:
+                # Strongly prefer complete multi-digit reads over dropped-digit shorter reads (fixes 767->67, 106->16)
+                score = conf + min(0.16, min_margin * 0.5) + (0.26 * len(txt)) + (0.03 if th == 130 else 0.0)
+                if best.val is None or score > best_score:
+                    best = rd
+                    best_score = score
+                if th == 130 and conf >= 0.85 and min_margin >= 0.20 and len(txt) >= 3:
+                    return best
+        return best
+
+    def parse_focus_as(
+        self,
+        bgr: np.ndarray,
+        bank: str = "focus_stat",
+        thresh: int = 150,
+    ) -> tuple[float | None, float, float]:
+        if bgr.size == 0:
+            return None, 0.0, 0.0
+        up = cv2.resize(bgr, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        use_bank = bank if self.has_bank(bank) else "stat_tiny"
+        best_res: tuple[float | None, float, float] = (None, 0.0, 0.0)
+        best_score = -1.0
+        for th in (thresh, 170, 130):
+            txt, conf, min_margin, _ = self.read_text_with_candidates(
+                up, use_bank, allowed="0123456789.", mode="white", thresh=th,
+                min_h=8, max_aspect_split=1.08, min_score=0.40,
+            )
+            val: float | None = None
+            bonus = 0.0
+            m = re.fullmatch(r"(\d)\.(\d{2})", txt)
+            if m:
+                v = round(float(f"{m.group(1)}.{m.group(2)}"), 2)
+                if 0.30 <= v <= 3.50:
+                    val = v
+                    bonus = 0.08
+            elif re.fullmatch(r"\d{3}", txt):
+                v = round(int(txt) / 100.0, 2)
+                if 0.30 <= v <= 3.50:
+                    val = v
+            if val is not None:
+                sc = conf + min(0.15, min_margin * 0.5) + bonus + (0.04 if th == 150 else 0.0)
+                if sc > best_score:
+                    best_score = sc
+                    best_res = (val, conf, min_margin)
+                if conf >= 0.78 and min_margin >= 0.14 and m:
+                    return best_res
+        return best_res
+
+    def parse_focus_level(
+        self,
+        bgr: np.ndarray,
+        bank: str = "focus_lvl",
+    ) -> FocusIntRead:
+        if bgr.size == 0:
+            return FocusIntRead(None, 0.0, 0.0, "", ())
+        # Trim 2px on left edge (avoids bright champion portrait pixels like Locke's collar/hair!)
+        inner = bgr[:, 2:] if bgr.shape[1] > 14 else bgr
+        up = cv2.resize(inner, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        use_bank = bank if self.has_bank(bank) else "stat_tiny"
+        best: FocusIntRead = FocusIntRead(None, 0.0, 0.0, "", ())
+        for th in (175, 160):
+            txt, conf, min_margin, per_box_top2 = self.read_text_with_candidates(
+                up, use_bank, allowed="0123456789", mode="white_strict", thresh=th,
+                min_h=10, max_aspect_split=1.05, min_score=0.40,
+            )
+            val: int | None = None
+            if re.fullmatch(r"\d{1,2}", txt):
+                iv = int(txt)
+                if 1 <= iv <= 20:
+                    val = iv
+            elif len(txt) == 3 and re.fullmatch(r"\d{3}", txt):
+                # Rare bright portrait speck on left edge -> keep right-aligned 2-digit level if valid
+                iv2 = int(txt[-2:])
+                if 10 <= iv2 <= 20:
+                    val = iv2
+                    conf *= 0.90
+            cands = self._expand_int_candidates(per_box_top2, 1, 20, val)
+            cand_rd = FocusIntRead(val=val, conf=conf, min_margin=min_margin, raw_txt=txt, candidates=cands)
+            if val is not None and conf >= best.conf:
+                best = cand_rd
+                if conf >= 0.80:
+                    return best
+        return best
+
+    def parse_focus_rank(
+        self,
+        bgr: np.ndarray,
+        max_rank: int = 5,
+        bank: str = "focus_lvl",
+    ) -> FocusIntRead:
+        if bgr.size == 0:
+            return FocusIntRead(None, 0.0, 0.0, "", ())
+        up = cv2.resize(bgr, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        use_bank = bank if self.has_bank(bank) else ("focus_stat" if self.has_bank("focus_stat") else "stat_tiny")
+        allowed = "".join(str(d) for d in range(max_rank + 1))
+        txt, conf, min_margin, per_box_top2 = self.read_text_with_candidates(
+            up, use_bank, allowed=allowed, mode="white_strict", thresh=165,
+            min_h=10, max_aspect_split=1.10, min_score=0.42,
+        )
+        val = int(txt) if (len(txt) == 1 and txt in allowed) else None
+        cands = self._expand_int_candidates(per_box_top2, 0, max_rank, val) if len(per_box_top2) == 1 else ((val,) if val is not None else ())
+        return FocusIntRead(val=val, conf=conf, min_margin=min_margin, raw_txt=txt, candidates=cands)
+
+    def _get_bar_sliding_templates(
+        self,
+        bank: str,
+        target_h: int,
+    ) -> list[tuple[str, np.ndarray, int, int]]:
+        cache = getattr(self, "_bar_tmpl_cache", None)
+        if cache is None:
+            cache = {}
+            self._bar_tmpl_cache = cache
+        key = (bank, target_h)
+        if key in cache:
+            return cache[key]
+        binfo = self.banks.get(bank)
+        if not binfo:
+            return []
+        tmpls: list[tuple[str, np.ndarray, int, int]] = []
+        pad_x, pad_y = 1, 1
+        for ch, raw, asp in zip(binfo["chars"], binfo["raw"], binfo["aspects"]):
+            tw = max(4, int(round(target_h * float(asp))))
+            t = cv2.resize(raw.astype(np.float32), (tw, target_h), interpolation=cv2.INTER_AREA)
+            tp = cv2.copyMakeBorder(t, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=0.0)
+            tmpls.append((ch, tp, tw + 2 * pad_x, target_h + 2 * pad_y))
+        cache[key] = tmpls
+        return tmpls
+
+    def parse_focus_fraction(
+        self,
+        bgr: np.ndarray,
+        lo_max: int = 50,
+        hi_max: int = 12000,
+        bank: str = "focus_bar",
+        is_hp: bool = False,
+    ) -> FocusFracRead:
+        """Zero-segmentation sliding-window template OCR on 2x min-channel HP / Mana / Energy / Dead bars."""
+        if bgr.size == 0 or bgr.shape[1] < 16:
+            return FocusFracRead(None, None, 0.0, 0.0, "", (), ())
+        use_bank = bank if self.has_bank(bank) else "hud_small"
+        th_h = 12 if is_hp else 18
+        tmpls = self._get_bar_sliding_templates(use_bank, th_h)
+        if not tmpls:
+            return FocusFracRead(None, None, 0.0, 0.0, "", (), ())
+
+        inner = bgr[:, 2:-2]
+        c2 = cv2.resize(inner, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        mc = c2.min(axis=2).astype(np.float32)
+        mc_pad = cv2.copyMakeBorder(mc, 2, 2, 3, 3, cv2.BORDER_CONSTANT, value=0.0)
+        # Saturation map (for filtering colored red-damage vertical bar edges against '1'/'/')
+        hsv2 = cv2.cvtColor(c2, cv2.COLOR_BGR2HSV)
+        sat_pad = cv2.copyMakeBorder(hsv2[:, :, 1].astype(np.float32), 2, 2, 3, 3, cv2.BORDER_CONSTANT, value=255.0)
+
+        # Lock onto the single best vertical row y_best using wide digits (0,2..9)
+        y_scores = np.zeros(mc_pad.shape[0], dtype=np.float32)
+        for ch, tp, pw, ph in tmpls:
+            if ch in ("1", "/") or mc_pad.shape[0] < ph or mc_pad.shape[1] < pw:
+                continue
+            res = cv2.matchTemplate(mc_pad, tp, cv2.TM_CCOEFF_NORMED)
+            y_scores[:res.shape[0]] = np.maximum(y_scores[:res.shape[0]], res.max(axis=1))
+        y_lo, y_hi = (5, 16) if is_hp else (4, 14)
+        y_end = min(y_hi, len(y_scores))
+        if y_end <= y_lo:
+            return FocusFracRead(None, None, 0.0, 0.0, "", (), ())
+        y_best = y_lo + int(np.argmax(y_scores[y_lo:y_end]))
+        ph0 = th_h + 2
+        by0 = max(0, y_best - 1)
+        by1 = min(mc_pad.shape[0], y_best + ph0 + 1)
+        band = mc_pad[by0:by1, :]
+        sat_band = sat_pad[by0:by1, :]
+
+        # Store per-match (eff, sc, ch, x0, x1)
+        cands: list[tuple[float, float, str, int, int]] = []
+        raw_maps: dict[str, np.ndarray] = {}
+        bw_total = band.shape[1]
+        for ch, tp, pw, ph in tmpls:
+            if band.shape[0] < ph or band.shape[1] < pw:
+                continue
+            res = cv2.matchTemplate(band, tp, cv2.TM_CCOEFF_NORMED)
+            col_max = res.max(axis=0)
+            raw_maps[ch] = col_max
+            if ch == "/":
+                min_sc = 0.62 if is_hp else 0.56
+            elif ch == "1":
+                min_sc = 0.72
+            else:
+                min_sc = 0.60 if is_hp else 0.62
+            for x in range(len(col_max)):
+                sc = float(col_max[x])
+                if sc < min_sc:
+                    continue
+                if ch == "/":
+                    cx_sl = x + 0.5 * pw
+                    if not (0.26 * bw_total <= cx_sl <= 0.74 * bw_total):
+                        continue
+                p = band[:, x:x + pw]
+                p_max = float(p.max())
+                p_rng = float(p_max - p.min())
+                if p_rng < (55.0 if is_hp else 75.0):
+                    continue
+                if p_max < (105.0 if is_hp else 135.0):
+                    continue
+                # Reject colored vertical bar edges (green->black / yellow->black edges have high saturation!)
+                sp = sat_band[:, x:x + pw]
+                bright_m = p >= (p.min() + 0.60 * p_rng)
+                if not bright_m.any():
+                    continue
+                med_sat = float(np.median(sp[bright_m]))
+                if ch in ("1", "/"):
+                    max_sat = 145.0 if ch == "1" else (165.0 if is_hp else 185.0)
+                    if med_sat > max_sat:
+                        continue
+                elif med_sat > (185.0 if is_hp else 195.0):
+                    continue
+                # Priority bonus: digits 0-9 outrank '/' by +0.08 so '7' is never hijacked by '/'
+                if ch == "/":
+                    eff = sc - 0.04
+                elif ch == "1":
+                    eff = sc + 0.02
+                else:
+                    eff = sc + 0.04
+                cands.append((eff, sc, ch, x, x + pw))
+
+        cands.sort(reverse=True)
+        picked: list[tuple[float, float, str, int, int]] = []
+        for eff, sc, ch, x0, x1 in cands:
+            cx = 0.5 * (x0 + x1)
+            conflict = False
+            for _, _, _, px0, px1 in picked:
+                pcx = 0.5 * (px0 + px1)
+                ov = min(x1, px1) - max(x0, px0)
+                min_w = min(x1 - x0, px1 - px0)
+                if ov > 0.28 * min_w or abs(cx - pcx) < max(5.0, 0.50 * min_w):
+                    conflict = True
+                    break
+            if not conflict:
+                picked.append((eff, sc, ch, x0, x1))
+
+        picked.sort(key=lambda z: z[3])
+        if not picked:
+            return FocusFracRead(None, None, 0.0, 0.0, "", (), ())
+
+        w_mid = 0.5 * bw_total
+        sl_positions = [i for i, z in enumerate(picked) if z[2] == "/"]
+        max_digit_gap = 7 if is_hp else 10
+        max_sl_gap = 16 if is_hp else 22
+
+        if sl_positions:
+            # Prefer the '/' with balanced widest neighbor gap near center (prevents '7' in '1767/1/67' hijacking '/')
+            def _sl_rank(idx: int) -> tuple[float, float]:
+                gl = (picked[idx][3] - picked[idx - 1][4]) if idx > 0 else -10.0
+                gr = (picked[idx + 1][3] - picked[idx][4]) if idx + 1 < len(picked) else -10.0
+                dist_c = abs(0.5 * (picked[idx][3] + picked[idx][4]) - w_mid)
+                return (min(gl, gr) + 0.25 * (gl + gr) - dist_c * 0.15, -dist_c)
+            sl_i = max(sl_positions, key=_sl_rank)
+            lo_i = sl_i
+            while lo_i > 0:
+                allowed_g = max_sl_gap if lo_i == sl_i else max_digit_gap
+                if (picked[lo_i][3] - picked[lo_i - 1][4]) <= allowed_g:
+                    lo_i -= 1
+                else:
+                    break
+            hi_i = sl_i
+            while hi_i < len(picked) - 1:
+                allowed_g = max_sl_gap if hi_i == sl_i else max_digit_gap
+                if (picked[hi_i + 1][3] - picked[hi_i][4]) <= allowed_g:
+                    hi_i += 1
+                else:
+                    break
+            kept = picked[lo_i:hi_i + 1]
+            rel_sl = sl_i - lo_i
+            left_items = kept[:rel_sl]
+            right_items = kept[rel_sl + 1:]
+        else:
+            # Gap fallback (fixes yellow Energy bars like '200200', '160200', '153200' when '/' is faint!)
+            min_split_gap = 6 if is_hp else 9
+            best_split = None
+            best_gap = -1.0
+            for i in range(len(picked) - 1):
+                gap = picked[i + 1][3] - picked[i][4]
+                g_mid = 0.5 * (picked[i][4] + picked[i + 1][3])
+                if gap >= min_split_gap and (0.28 * bw_total <= g_mid <= 0.72 * bw_total):
+                    if gap > best_gap:
+                        best_gap = gap
+                        best_split = i
+            if best_split is not None:
+                lo_i = best_split
+                while lo_i > 0 and (picked[lo_i][3] - picked[lo_i - 1][4]) <= max_digit_gap:
+                    lo_i -= 1
+                hi_i = best_split + 1
+                while hi_i < len(picked) - 1 and (picked[hi_i + 1][3] - picked[hi_i][4]) <= max_digit_gap:
+                    hi_i += 1
+                left_items = picked[lo_i:best_split + 1]
+                right_items = picked[best_split + 1:hi_i + 1]
+                kept = left_items + right_items
+            else:
+                # Fallback when '/' itself was misread as '7' or '1' (e.g. Olaf '120573651' -> '1205/3651'!)
+                sub_i = None
+                best_sub_sc = -999.0
+                for i in range(1, len(picked) - 1):
+                    if picked[i][2] not in ("7", "1"):
+                        continue
+                    cx_i = 0.5 * (picked[i][3] + picked[i][4])
+                    if not (0.26 * bw_total <= cx_i <= 0.74 * bw_total):
+                        continue
+                    gl = picked[i][3] - picked[i - 1][4]
+                    gr = picked[i + 1][3] - picked[i][4]
+                    sc_i = min(gl, gr) + 0.3 * (gl + gr) - abs(cx_i - w_mid) * 0.1
+                    if sc_i > best_sub_sc:
+                        best_sub_sc = sc_i
+                        sub_i = i
+                if sub_i is None:
+                    txt = "".join(z[2] for z in picked)
+                    return FocusFracRead(None, None, float(np.mean([z[1] for z in picked])), 0.0, txt, (), ())
+                lo_i = sub_i
+                while lo_i > 0:
+                    allowed_g = max_sl_gap if lo_i == sub_i else max_digit_gap
+                    if (picked[lo_i][3] - picked[lo_i - 1][4]) <= allowed_g:
+                        lo_i -= 1
+                    else:
+                        break
+                hi_i = sub_i
+                while hi_i < len(picked) - 1:
+                    allowed_g = max_sl_gap if hi_i == sub_i else max_digit_gap
+                    if (picked[hi_i + 1][3] - picked[hi_i][4]) <= allowed_g:
+                        hi_i += 1
+                    else:
+                        break
+                left_items = picked[lo_i:sub_i]
+                right_items = picked[sub_i + 1:hi_i + 1]
+                kept = left_items + right_items
+
+        def _build_side_cands(side_items: list[tuple[float, float, str, int, int]]) -> tuple[int | None, tuple[int, ...], float]:
+            if not side_items:
+                return None, (), 0.0
+            chars_adj: list[str] = []
+            alt_choices: list[list[str]] = []
+            margins: list[float] = []
+            for _, sc, ch, x0, x1 in side_items:
+                # Any extra non-separator '/' inside left/right operands is a '7' on 12px HP bars (e.g. 1767/1/67 -> 1767/1767)
+                eff_ch = "7" if ch == "/" else ch
+                best_alt = None
+                best_alt_sc = -1.0
+                for ach, cmap in raw_maps.items():
+                    if ach in (eff_ch, "/") or x0 >= len(cmap):
+                        continue
+                    w_slice = cmap[max(0, x0 - 2):min(len(cmap), x0 + 3)]
+                    asc = float(w_slice.max()) if len(w_slice) else -1.0
+                    if asc > best_alt_sc:
+                        best_alt_sc = asc
+                        best_alt = ach
+                chars_adj.append(eff_ch)
+                mg = sc - best_alt_sc if best_alt is not None else 1.0
+                margins.append(mg)
+                if best_alt is not None and mg < 0.15:
+                    alt_choices.append([eff_ch, best_alt])
+                else:
+                    alt_choices.append([eff_ch])
+            s_str = "".join(chars_adj)
+            if not s_str.isdigit():
+                return None, (), 0.0
+            primary = int(s_str)
+            amb_cnt = sum(1 for c in alt_choices if len(c) > 1)
+            if amb_cnt > 2:
+                tight = sorted(range(len(margins)), key=lambda idx: margins[idx])[:2]
+                alt_choices = [alt_choices[i] if i in tight else [alt_choices[i][0]] for i in range(len(alt_choices))]
+            cands_out: list[int] = [primary]
+            for combo in product(*alt_choices):
+                cs = "".join(combo)
+                if cs.isdigit():
+                    iv = int(cs)
+                    if iv not in cands_out:
+                        cands_out.append(iv)
+                        if len(cands_out) >= 6:
+                            break
+            return primary, tuple(cands_out), float(min(margins)) if margins else 0.0
+
+        l_val, l_cands, l_mg = _build_side_cands(left_items)
+        r_val, r_cands, r_mg = _build_side_cands(right_items)
+        raw_txt = "".join(z[2] for z in left_items) + "/" + "".join(z[2] for z in right_items)
+        avg_cf = float(np.mean([z[1] for z in kept]))
+        l_cands = tuple(v for v in l_cands if 0 <= v <= hi_max)
+        r_cands = tuple(v for v in r_cands if lo_max <= v <= hi_max)
+        if l_val is not None and r_val is not None and lo_max <= r_val <= hi_max and 0 <= l_val <= r_val:
+            return FocusFracRead(l_val, r_val, avg_cf, min(l_mg, r_mg), raw_txt, l_cands, r_cands)
+        return FocusFracRead(None, None, avg_cf, min(l_mg, r_mg), raw_txt, l_cands, r_cands)
+
+    def parse_focus_cd(
+        self,
+        bgr: np.ndarray,
+        bank: str = "focus_cd",
+    ) -> tuple[float | None, float, float]:
+        if bgr.size == 0:
+            return None, 0.0, 0.0
+        up = cv2.resize(bgr, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        use_bank = bank if self.has_bank(bank) else "stat_tiny"
+        best_val: float | None = None
+        best_cf = 0.0
+        best_mg = 0.0
+        for th in (185, 165):
+            mask = extract_fg_mask(up, mode="white_strict", thresh=th)
+            raw_boxes = segment_glyph_boxes(mask, min_h=4, min_w=2, max_aspect_split=1.05)
+            # Strict upper-band CD digit filter: y in [2..9], h in [11..17], w >= 3
+            # Rejects BOTH vertical radial-sweep lines (y=0, h=19..20) AND lower sweep slivers (y>=18, h<=9)!
+            digit_boxes = sorted(
+                [b for b in raw_boxes if 2 <= b[1] <= 9 and 11 <= b[3] <= 17 and b[2] >= 3],
+                key=lambda b: b[0],
+            )
+            if not digit_boxes:
+                continue
+            # Build clean mask containing ONLY digit_boxes (never passes stray dots into OCR!)
+            d_mask = np.zeros_like(mask)
+            for bx, by, bw, bh in digit_boxes:
+                d_mask[by:by + bh, bx:bx + bw] = mask[by:by + bh, bx:bx + bw]
+            bx0 = max(0, digit_boxes[0][0] - 1)
+            by0 = max(0, min(b[1] for b in digit_boxes) - 1)
+            bx1 = min(up.shape[1], max(b[0] + b[2] for b in digit_boxes) + 1)
+            by1 = min(up.shape[0], max(b[1] + b[3] for b in digit_boxes) + 1)
+            # Render digits cleanly on black bg (so removed vertical sweep lines can't re-enter OCR!)
+            sub_g = cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)
+            sub_clean = np.where(d_mask > 0, sub_g, 0)[by0:by1, bx0:bx1]
+            sub = cv2.cvtColor(sub_clean, cv2.COLOR_GRAY2BGR)
+            txt, conf, min_margin, _ = self.read_text_with_candidates(
+                sub, use_bank, allowed="0123456789", mode="white_strict", thresh=th,
+                min_h=9, max_aspect_split=1.05, min_score=0.42,
+            )
+            if not re.fullmatch(r"\d{1,3}", txt):
+                continue
+            # LoL ONLY shows a decimal below 1.0s ('0.1'..'0.9') — never for multi-digit integer CDs!
+            if len(txt) == 2 and txt[0] == "0" and txt[1] != "0":
+                val = round(float(f"0.{txt[1]}"), 1)
+            elif len(txt) == 2 and txt[0] == "0" and txt[1] == "0":
+                continue
+            else:
+                iv = int(txt)
+                if not (1 <= iv <= 360):
+                    continue
+                val = float(iv)
+            if 0.1 <= val <= 360.0 and conf > best_cf:
+                best_val, best_cf, best_mg = val, conf, min_margin
+                if conf >= 0.80:
+                    return best_val, best_cf, best_mg
+        return best_val, best_cf, best_mg
+
+    def parse_focus_stack(
+        self,
+        bgr: np.ndarray,
+        bank: str = "focus_cd",
+    ) -> FocusIntRead:
+        if bgr.size == 0:
+            return FocusIntRead(None, 0.0, 0.0, "", ())
+        # Trim 2px on right edge to avoid outer white icon border matching trailing '1' (e.g. Corki R 3->31)
+        inner = bgr[:, :-2] if bgr.shape[1] > 16 else bgr
+        up = cv2.resize(inner, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        use_bank = bank if self.has_bank(bank) else "stat_tiny"
+        mask = extract_fg_mask(up, mode="white_strict", thresh=160)
+        raw_boxes = segment_glyph_boxes(mask, min_h=12, max_aspect_split=1.05)
+        # Keep only crisp overhang-aligned stack/charge digits (y <= 5, height 13..17, width >= 4)
+        valid_boxes = [
+            b for b in raw_boxes
+            if 0 <= b[1] <= 5 and 13 <= b[3] <= 17 and b[2] >= 4
+        ]
+        if not valid_boxes:
+            return FocusIntRead(None, 0.0, 0.0, "", ())
+        valid_boxes.sort(key=lambda b: b[0])
+        # Real corner badges are strictly right-aligned inside the icon box (rightmost edge >= 40 in trimmed 60px crop)
+        if valid_boxes[-1][0] + valid_boxes[-1][2] < 40:
+            return FocusIntRead(None, 0.0, 0.0, "", ())
+        kept = [valid_boxes[-1]]
+        for b in reversed(valid_boxes[:-1]):
+            if kept[0][0] - (b[0] + b[2]) <= 12:
+                kept.insert(0, b)
+            else:
+                break
+        bx0 = max(0, kept[0][0] - 1)
+        bx1 = min(up.shape[1], kept[-1][0] + kept[-1][2] + 1)
+        by0 = max(0, min(b[1] for b in kept) - 1)
+        by1 = min(up.shape[0], max(b[1] + b[3] for b in kept) + 1)
+        sub = up[by0:by1, bx0:bx1]
+        txt, conf, min_margin, per_box_top2 = self.read_text_with_candidates(
+            sub, use_bank, allowed="0123456789", mode="white_strict", thresh=160,
+            min_h=12, max_aspect_split=1.05, min_score=0.45,
+        )
+        val: int | None = None
+        if re.fullmatch(r"\d{1,4}", txt):
+            iv = int(txt)
+            if 1 <= iv <= 9999:
+                val = iv
+        cands = self._expand_int_candidates(per_box_top2, 1, 9999, val)
+        return FocusIntRead(val=val, conf=conf, min_margin=min_margin, raw_txt=txt, candidates=cands)
+
+    def parse_obj_timer_sec(
+        self,
+        bgr: np.ndarray,
+        max_sec: int = 485,
+        thresh: int = 170,
+        bank: str = "top_bold",
+    ) -> ObjTimerRead:
+        """Strictly parse top-left objective or Elder buff 'M:SS' timer with vertical-band anti-nametag filter."""
+        if bgr.size == 0:
+            return ObjTimerRead(None, 0.0, 0.0, "", ())
+        use_bank = bank if self.has_bank(bank) else "top_bold"
+        mask = extract_fg_mask(bgr, mode="white_strict", thresh=thresh)
+        raw_boxes = segment_glyph_boxes(mask, min_h=12, max_aspect_split=1.08)
+        # Actual digits are h=20, colon h=14..16 centered vertically inside 34px-tall ROI.
+        # Filter strictly to 3 <= y <= 17 and 11 <= h <= 26 to reject tiny nametag/healthbar noise.
+        kept = sorted(
+            [b for b in raw_boxes if 3 <= b[1] <= 17 and 11 <= b[3] <= 26 and b[2] >= 2],
+            key=lambda b: b[0],
+        )
+        if not kept:
+            return ObjTimerRead(None, 0.0, 0.0, "", ())
+        d_mask = np.zeros_like(mask)
+        for bx, by, bw, bh in kept:
+            d_mask[by:by + bh, bx:bx + bw] = mask[by:by + bh, bx:bx + bw]
+        bx0 = max(0, kept[0][0] - 1)
+        by0 = max(0, min(b[1] for b in kept) - 1)
+        bx1 = min(bgr.shape[1], max(b[0] + b[2] for b in kept) + 1)
+        by1 = min(bgr.shape[0], max(b[1] + b[3] for b in kept) + 1)
+        sub_g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        sub_clean = np.where(d_mask > 0, sub_g, 0)[by0:by1, bx0:bx1]
+        sub = cv2.cvtColor(sub_clean, cv2.COLOR_GRAY2BGR)
+        txt, conf, min_margin, per_box_top2 = self.read_text_with_candidates(
+            sub, use_bank, allowed="0123456789:", mode="white_strict", thresh=thresh,
+            min_h=12, max_aspect_split=1.08, min_score=0.45,
+        )
+
+        def _parse_mss(s: str, mean_conf: float = 1.0, all_tall: bool = False) -> int | None:
+            t = s.strip()
+            m = re.fullmatch(r"(\d):(\d{2})", t)
+            if m:
+                mm, ss = int(m.group(1)), int(m.group(2))
+                if ss < 60:
+                    val = mm * 60 + ss
+                    if 0 <= val <= max_sec:
+                        return val
+                return None
+            # Strict 3-digit colon-dropped fallback
+            m3 = re.fullmatch(r"(\d)(\d{2})", t)
+            if m3 and all_tall and mean_conf >= 0.80:
+                mm, ss = int(m3.group(1)), int(m3.group(2))
+                if ss < 60:
+                    val = mm * 60 + ss
+                    if 0 <= val <= max_sec:
+                        return val
+            return None
+
+        digit_heights = [b[3] for b in kept]
+        all_tall_3 = (len(kept) == 3 and all(h >= 16 for h in digit_heights))
+        primary = _parse_mss(txt, mean_conf=conf, all_tall=all_tall_3)
+        cands: list[int] = []
+        if primary is not None:
+            cands.append(primary)
+        if per_box_top2:
+            amb: list[tuple[float, int]] = []
+            for idx, top2 in enumerate(per_box_top2):
+                if len(top2) >= 2 and (top2[0][1] - top2[1][1]) < 0.16:
+                    amb.append((top2[0][1] - top2[1][1], idx))
+            amb.sort()
+            use_pos = {idx for _, idx in amb[:2]}
+            choices = [
+                [ch for ch, _ in top2[:2]] if idx in use_pos else [top2[0][0]]
+                for idx, top2 in enumerate(per_box_top2)
+            ]
+            for combo in product(*choices):
+                cv = _parse_mss("".join(combo), mean_conf=conf, all_tall=all_tall_3)
+                if cv is not None and cv not in cands:
+                    cands.append(cv)
+                    if len(cands) >= 6:
+                        break
+        return ObjTimerRead(sec=primary, conf=conf, min_margin=min_margin, raw_txt=txt, candidates=tuple(cands))

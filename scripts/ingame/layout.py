@@ -19,7 +19,13 @@ HUD_MODE_UNKNOWN = "unknown"
 # ---------------------------------------------------------------------------
 # Zone 1: Top-Left Objectives & Top-Center Scoreboard
 # ---------------------------------------------------------------------------
-TOP_LEFT_STRIP = (6, 8, 236, 62)  # x0, y0, x1, y1
+TOP_LEFT_STRIP = (6, 8, 236, 62)  # x0, y0, x1, y1 (230x54 even dims)
+TOP_OBJ_SLOT0_ICON = (15, 15, 51, 55)            # 36x40 Voidgrubs / Herald / Baron
+TOP_OBJ_SLOT0_TIMER = (59, 18, 110, 52)          # 51x34 M:SS when Top Pit is respawning
+TOP_OBJ_SLOT1_ICON_COMPACT = (63, 15, 99, 55)    # 36x40 Dragon/Elder icon when Top Pit is UP
+TOP_OBJ_SLOT1_TIMER_COMPACT = (107, 18, 158, 52) # 51x34
+TOP_OBJ_SLOT1_ICON_WIDE = (123, 15, 159, 55)     # 36x40 Dragon/Elder icon when Top Pit has a timer
+TOP_OBJ_SLOT1_TIMER_WIDE = (167, 18, 218, 52)    # 51x34
 TOP_CENTER_BAR = (515, 8, 1405, 106)
 
 TOP_ROIS: dict[str, tuple[int, int, int, int]] = {
@@ -78,6 +84,38 @@ BARON_PROG_BAR_ROIS: dict[str, tuple[int, int, int, int]] = {
 TOP_BARON_LEFT_STRIP = (340, 12, 514, 72)    # 174x60
 TOP_BARON_RIGHT_STRIP = (1406, 12, 1580, 72)  # 174x60
 
+# Active Elder Dragon Buff card (normal side-of-top-HUD + compact stacked under Baron Powerplay)
+ELDER_ICON_TEMPLATE_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "blue": (466, 14, 506, 58),   # 40x44
+    "red": (1414, 14, 1454, 58),  # 40x44
+}
+ELDER_SEARCH_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "blue": (450, 10, 514, 62),   # 64x52 slide-in corridor
+    "red": (1406, 10, 1470, 62),  # 64x52 slide-in corridor
+}
+ELDER_TIMER_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "blue": (392, 18, 462, 52),   # 70x34
+    "red": (1458, 18, 1528, 52),  # 70x34
+}
+ELDER_PROG_BAR_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "blue": (388, 60, 506, 68),   # 118x8
+    "red": (1414, 60, 1532, 68),  # 118x8
+}
+ELDER_STACKED_ICON_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "blue": (340, 76, 369, 105),  # 29x29
+    "red": (1551, 76, 1580, 105), # 29x29
+}
+ELDER_STACKED_SEARCH_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "blue": (334, 70, 514, 110),   # 180x40
+    "red": (1406, 70, 1586, 110),  # 180x40
+}
+ELDER_STACKED_BAR_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "blue": (372, 86, 506, 96),   # 134x10
+    "red": (1414, 86, 1548, 96),  # 134x10
+}
+TOP_ELDER_LEFT_STRIP = (334, 10, 514, 110)    # 180x100 even
+TOP_ELDER_RIGHT_STRIP = (1406, 10, 1586, 110) # 180x100 even
+
 # Dragon slots along bottom row of top scoreboard (up to 4 per team, y=75..101).
 # Blue dragons fill right-to-left from clock; Red dragons fill left-to-right from clock.
 BLUE_DRAGON_SLOTS: list[tuple[int, int, int, int]] = [
@@ -94,38 +132,50 @@ RED_DRAGON_SLOTS: list[tuple[int, int, int, int]] = [
 ]
 
 # ---------------------------------------------------------------------------
-# Zone 2: Bottom-Left Selected Champion Panel
+# Zone 2: Bottom-Left Selected Champion Panel (verified Worlds 2026 1080p, Games 1-4)
 # ---------------------------------------------------------------------------
-BOT_LEFT_PANEL = (0, 815, 286, 976)
+BOT_LEFT_PANEL = (10, 862, 284, 974)  # 274x112 compact panel crop for Stage-2 buffering
+BOT_LEFT_STAT_ICON_ANCHORS: tuple[tuple[int, int, int, int], tuple[int, int, int, int]] = (
+    (171, 865, 186, 920),  # Left icon column: AD sword, Armor shield, AS icon (15x55)
+    (218, 865, 234, 920),  # Right icon column: AP wand, MR ring, MS boot (16x55) -> combined 31x55
+)
 BOT_LEFT_ROIS: dict[str, tuple[int, int, int, int]] = {
-    "portrait": (11, 862, 61, 912),
-    "level": (51, 900, 68, 916),
-    "hp_bar": (73, 866, 154, 880),
-    "resource_bar": (73, 885, 154, 899),
-    "xp_bar": (70, 903, 157, 910),
-    "ad": (182, 862, 217, 879),
-    "ap": (231, 862, 266, 879),
-    "armor": (182, 881, 217, 898),
-    "mr": (231, 881, 266, 898),
-    "attack_speed": (182, 899, 217, 916),
-    "move_speed": (231, 899, 266, 916),
+    "portrait": (14, 868, 64, 918),       # 50x50 champion portrait
+    "level": (46, 906, 69, 923),          # 23x17 level badge (supports Lv 1..20)
+    "hp_bar": (71, 870, 164, 886),        # 93x16 green HP bar + 'cur / max'
+    "resource_bar": (71, 890, 164, 906),  # 93x16 blue Mana / yellow Energy bar + 'cur / max'
+    "xp_bar": (71, 909, 164, 917),        # 93x8 purple XP bar
+    "ad": (188, 867, 218, 880),           # icon-free pure black bg
+    "ap": (236, 867, 272, 880),
+    "armor": (188, 886, 218, 898),
+    "mr": (236, 886, 272, 898),
+    "attack_speed": (188, 905, 218, 918),
+    "move_speed": (236, 905, 272, 918),
 }
 
-# Passive + Q, W, E, R + Summ1, Summ2 boxes (y=926..956) and rank digit boxes (y=951..966)
+# Exact 30x30 icon squares (artwork begins y=935; top overhang y=931..934 holds corner stacks/charges)
 BOT_LEFT_SPELLS: dict[str, tuple[int, int, int, int]] = {
-    "passive": (12, 926, 43, 957),
-    "q": (49, 926, 80, 957),
-    "w": (85, 926, 116, 957),
-    "e": (121, 926, 152, 957),
-    "r": (157, 926, 188, 957),
-    "summ1": (202, 926, 233, 957),
-    "summ2": (238, 926, 269, 957),
+    "passive": (14, 934, 44, 964),
+    "q": (50, 934, 80, 964),
+    "w": (86, 934, 116, 964),
+    "e": (122, 934, 152, 964),
+    "r": (158, 934, 188, 964),
+    "summ1": (204, 934, 234, 964),
+    "summ2": (238, 934, 268, 964),
+}
+# Non-overlapping vertical bands for stacks/charges, center CD, and rank digits:
+BOT_LEFT_SPELL_STACK_OVERHANG_Y = (931, 935)
+BOT_LEFT_SPELL_STACKS: dict[str, tuple[int, int, int, int]] = {
+    k: (x0, 931, x1 + 2, 942) for k, (x0, _, x1, _) in BOT_LEFT_SPELLS.items()
+}
+BOT_LEFT_SPELL_CD_TEXT: dict[str, tuple[int, int, int, int]] = {
+    k: (x0, 940, x1, 955) for k, (x0, _, x1, _) in BOT_LEFT_SPELLS.items()
 }
 BOT_LEFT_SPELL_RANKS: dict[str, tuple[int, int, int, int]] = {
-    "q": (56, 951, 74, 967),
-    "w": (92, 951, 110, 967),
-    "e": (128, 951, 146, 967),
-    "r": (164, 951, 182, 967),
+    "q": (58, 956, 72, 968),
+    "w": (94, 956, 108, 968),
+    "e": (130, 956, 144, 968),
+    "r": (166, 956, 180, 968),
 }
 
 # ---------------------------------------------------------------------------

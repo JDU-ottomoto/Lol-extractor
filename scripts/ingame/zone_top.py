@@ -11,9 +11,20 @@ from .layout import (
     BARON_PROG_BAR_ROIS,
     BARON_SEARCH_ROIS,
     BLUE_DRAGON_SLOTS,
+    ELDER_PROG_BAR_ROIS,
+    ELDER_SEARCH_ROIS,
+    ELDER_STACKED_BAR_ROIS,
+    ELDER_STACKED_SEARCH_ROIS,
+    ELDER_TIMER_ROIS,
     RED_DRAGON_SLOTS,
     TOP_GOLD_ANCHOR_ROIS,
     TOP_LEFT_STRIP,
+    TOP_OBJ_SLOT0_ICON,
+    TOP_OBJ_SLOT0_TIMER,
+    TOP_OBJ_SLOT1_ICON_COMPACT,
+    TOP_OBJ_SLOT1_ICON_WIDE,
+    TOP_OBJ_SLOT1_TIMER_COMPACT,
+    TOP_OBJ_SLOT1_TIMER_WIDE,
     TOP_ROIS,
     TOP_TOWER_ANCHOR_ROIS,
 )
@@ -148,6 +159,114 @@ def match_baron_powerplay_side(
     return float(mx), purp, bar_p, (x0 + lx, y0 + ly)
 
 
+def _elder_solid_edge_frac(frame: np.ndarray, side: str) -> float:
+    """Solid bright-cyan fill fraction in the 10px scoreboard-adjacent edge of the normal Elder bar.
+
+    Cleanly rejects glowing cyan pit terrain behind the bar (0.00) while catching the very first
+    peek sliver of a real sliding Elder card (0.60..1.00).
+    """
+    bx0, by0, bx1, by1 = ELDER_PROG_BAR_ROIS[side]
+    bhsv = cv2.cvtColor(frame[by0:by1, bx0:bx1], cv2.COLOR_BGR2HSV)
+    solid_cm = (bhsv[:, :, 0] >= 82) & (bhsv[:, :, 0] <= 98) & (bhsv[:, :, 1] > 180) & (bhsv[:, :, 2] > 190)
+    edge = solid_cm[:, -10:] if side == "blue" else solid_cm[:, :10]
+    return float((edge.sum(axis=0) >= 5).mean())
+
+
+def _match_elder_buff_side(
+    frame: np.ndarray,
+    tmpl_norm_gray: np.ndarray | None,
+    tmpl_stk_gray: np.ndarray | None,
+    side: str,
+) -> tuple[bool, bool, float, float, float]:
+    """Match normal (40x44) or stacked (29x29) Elder Dragon buff card on Blue/Red side.
+
+    Returns (hit, is_stacked, ncc, icon_cyan_frac, bar_cyan_frac).
+    """
+    best_bar = 0.0
+    # 1) Normal card
+    if tmpl_norm_gray is not None:
+        sx0, sy0, sx1, sy1 = ELDER_SEARCH_ROIS[side]
+        roi = frame[sy0:sy1, sx0:sx1]
+        roi_g = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        th, tw = tmpl_norm_gray.shape[:2]
+        res = cv2.matchTemplate(roi_g, tmpl_norm_gray, cv2.TM_CCOEFF_NORMED)
+        _, mx, _, loc = cv2.minMaxLoc(res)
+        lx, ly = int(loc[0]), int(loc[1])
+        patch = roi[ly:ly + th, lx:lx + tw]
+        phsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        cyan = float(((phsv[:, :, 0] >= 78) & (phsv[:, :, 0] <= 105) & (phsv[:, :, 1] > 70) & (phsv[:, :, 2] > 50)).mean())
+        bx0, by0, bx1, by1 = ELDER_PROG_BAR_ROIS[side]
+        bhsv = cv2.cvtColor(frame[by0:by1, bx0:bx1], cv2.COLOR_BGR2HSV)
+        cmask = (bhsv[:, :, 0] >= 80) & (bhsv[:, :, 0] <= 102) & (bhsv[:, :, 1] > 110) & (bhsv[:, :, 2] > 130)
+        bar_c = float((cmask.sum(axis=0) >= 2).mean())
+        best_bar = max(best_bar, bar_c)
+        if float(mx) >= 0.78 and cyan >= 0.55:
+            return True, False, float(mx), cyan, bar_c
+        norm_mx, norm_cy = float(mx), cyan
+    else:
+        norm_mx, norm_cy = 0.0, 0.0
+
+    # 2) Stacked compact bar under Baron Powerplay
+    if tmpl_stk_gray is not None:
+        sx0, sy0, sx1, sy1 = ELDER_STACKED_SEARCH_ROIS[side]
+        roi = frame[sy0:sy1, sx0:sx1]
+        roi_g = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        th, tw = tmpl_stk_gray.shape[:2]
+        res = cv2.matchTemplate(roi_g, tmpl_stk_gray, cv2.TM_CCOEFF_NORMED)
+        _, mx, _, loc = cv2.minMaxLoc(res)
+        lx, ly = int(loc[0]), int(loc[1])
+        patch = roi[ly:ly + th, lx:lx + tw]
+        phsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        cyan = float(((phsv[:, :, 0] >= 78) & (phsv[:, :, 0] <= 105) & (phsv[:, :, 1] > 70) & (phsv[:, :, 2] > 50)).mean())
+        bx0, by0, bx1, by1 = ELDER_STACKED_BAR_ROIS[side]
+        bhsv = cv2.cvtColor(frame[by0:by1, bx0:bx1], cv2.COLOR_BGR2HSV)
+        cmask = (bhsv[:, :, 0] >= 80) & (bhsv[:, :, 0] <= 102) & (bhsv[:, :, 1] > 110) & (bhsv[:, :, 2] > 130)
+        bar_c = float((cmask.sum(axis=0) >= 2).mean())
+        best_bar = max(best_bar, bar_c)
+        if float(mx) >= 0.80 and cyan >= 0.55:
+            return True, True, float(mx), cyan, bar_c
+        if float(mx) > norm_mx:
+            return False, True, float(mx), cyan, best_bar
+
+    return False, False, norm_mx, norm_cy, best_bar
+
+
+def _dragon_hsv_compatible(el: str, crop: np.ndarray) -> bool:
+    """Validate HSV color compatibility for calibrated Dragon/Elder icon templates."""
+    inner = crop[4:-4, 4:-4]
+    if inner.size == 0:
+        return True
+    hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+    fg = (hsv[:, :, 2] > 90) & ((hsv[:, :, 1] > 40) | (hsv[:, :, 2] > 155))
+    if float(fg.mean()) < 0.14:
+        return False
+    med_h = float(np.median(hsv[:, :, 0][fg]))
+    med_s = float(np.median(hsv[:, :, 1][fg]))
+    if el == "elder":
+        bright_cyan = float(((hsv[:, :, 0] >= 80) & (hsv[:, :, 0] <= 102) & (hsv[:, :, 1] > 90) & (hsv[:, :, 2] > 120)).mean())
+        return bright_cyan >= 0.12 and 82.0 <= med_h <= 100.0
+    if el == "ocean":
+        return 68.0 <= med_h <= 96.0 and med_s >= 55.0
+    if el == "hextech":
+        return 88.0 <= med_h <= 122.0 and med_s >= 55.0
+    if el == "cloud":
+        bright = hsv[:, :, 2] > 145
+        if float(bright.mean()) < 0.14:
+            return False
+        return float(np.median(hsv[:, :, 1][bright])) <= 85.0
+    if el == "chemtech":
+        return 26.0 <= med_h <= 70.0 and med_s >= 65.0
+    if el == "mountain":
+        return 10.0 <= med_h <= 30.0 and med_s >= 65.0
+    if el == "infernal":
+        return (med_h <= 15.0 or med_h >= 165.0) and med_s >= 80.0
+    return True
+
+
+def _ncc_gray_u8(tmpl_vec: np.ndarray, patch_bgr: np.ndarray) -> float:
+    return _ncc_unit(tmpl_vec, patch_bgr)
+
+
 class TopZoneExtractor:
     """Extracts Top-Left objectives & Top-Center scoreboard with per-ROI dirty gating."""
 
@@ -158,9 +277,101 @@ class TopZoneExtractor:
         self._gold_anchors: dict[str, np.ndarray] = {}
         self._tower_anchors: dict[str, np.ndarray] = {}
         self._baron_tmpl_gray: np.ndarray | None = None
+        self._top_obj_tmpls: dict[str, np.ndarray] = {}
+        self._drag_tmpls: dict[str, np.ndarray] = {}
+        self._elder_norm_gray: np.ndarray | None = None
+        self._elder_stk_gray: np.ndarray | None = None
         self._load_gold_anchors()
         self._load_tower_anchors()
         self._load_baron_anchors()
+        self._load_obj_anchors()
+
+    def _load_obj_anchors(self) -> None:
+        ap = self.reader.profile_dir / "top_obj_anchors.npz"
+        if not ap.exists():
+            return
+        arrs = np.load(str(ap))
+        for k in arrs.files:
+            if k.startswith("top_") and k.endswith("_gray"):
+                name = k[len("top_"):-len("_gray")]
+                v = arrs[k].astype(np.float32).ravel()
+                v = v - v.mean()
+                n = float(np.linalg.norm(v))
+                if n > 1e-6:
+                    self._top_obj_tmpls[name] = v / n
+            elif k.startswith("drag_") and k.endswith("_gray"):
+                name = k[len("drag_"):-len("_gray")]
+                v = arrs[k].astype(np.float32).ravel()
+                v = v - v.mean()
+                n = float(np.linalg.norm(v))
+                if n > 1e-6:
+                    self._drag_tmpls[name] = v / n
+        if "elder_buff_icon_gray" in arrs:
+            self._elder_norm_gray = arrs["elder_buff_icon_gray"].astype(np.uint8)
+        if "elder_stacked_icon_gray" in arrs:
+            self._elder_stk_gray = arrs["elder_stacked_icon_gray"].astype(np.uint8)
+
+    def detect_elder_buff(self, frame: np.ndarray) -> dict[str, Any]:
+        """Detect active Blue/Red Elder Dragon buff card (normal or compact stacked under Baron)."""
+        if self._elder_norm_gray is None and self._elder_stk_gray is None:
+            return {
+                "elder_active_side": None,
+                "elder_buff_sec": None,
+                "elder_buff_stacked": False,
+                "elder_ncc": None,
+                "elder_bar_cyan_frac": None,
+                "elder_blue_bar_c": 0.0,
+                "elder_red_bar_c": 0.0,
+                "elder_blue_bar_edge": 0.0,
+                "elder_red_bar_edge": 0.0,
+            }
+        b_hit, b_stk, b_ncc, b_cy, b_bar = _match_elder_buff_side(
+            frame, self._elder_norm_gray, self._elder_stk_gray, "blue"
+        )
+        r_hit, r_stk, r_ncc, r_cy, r_bar = _match_elder_buff_side(
+            frame, self._elder_norm_gray, self._elder_stk_gray, "red"
+        )
+        b_edge = _elder_solid_edge_frac(frame, "blue")
+        r_edge = _elder_solid_edge_frac(frame, "red")
+        if b_hit and r_hit:
+            active = "blue" if b_ncc >= r_ncc else "red"
+        elif b_hit:
+            active = "blue"
+        elif r_hit:
+            active = "red"
+        else:
+            active = None
+
+        if active == "blue":
+            best_ncc, best_bar, is_stk = b_ncc, b_bar, b_stk
+        elif active == "red":
+            best_ncc, best_bar, is_stk = r_ncc, r_bar, r_stk
+        else:
+            if b_ncc >= r_ncc:
+                best_ncc, best_bar, is_stk = b_ncc, b_bar, False
+            else:
+                best_ncc, best_bar, is_stk = r_ncc, r_bar, False
+
+        buff_sec: int | None = None
+        if active is not None and not is_stk:
+            t_crop = self._crop(frame, ELDER_TIMER_ROIS[active])
+            for th in (170, 155, 185):
+                tr = self.reader.parse_obj_timer_sec(t_crop, max_sec=155, thresh=th)
+                if tr.sec is not None and tr.conf >= 0.72:
+                    buff_sec = tr.sec
+                    break
+
+        return {
+            "elder_active_side": active,
+            "elder_buff_sec": buff_sec,
+            "elder_buff_stacked": bool(active is not None and is_stk),
+            "elder_ncc": round(best_ncc, 4),
+            "elder_bar_cyan_frac": round(best_bar, 4),
+            "elder_blue_bar_c": round(b_bar, 4),
+            "elder_red_bar_c": round(r_bar, 4),
+            "elder_blue_bar_edge": round(b_edge, 4),
+            "elder_red_bar_edge": round(r_edge, 4),
+        }
 
     def _load_baron_anchors(self) -> None:
         ap = self.reader.profile_dir / "top_baron_anchors.npz"
@@ -291,89 +502,186 @@ class TopZoneExtractor:
         x0, y0, x1, y1 = box
         return frame[y0:y1, x0:x1]
 
-    def _parse_top_left_objectives(self, frame: np.ndarray, clock_sec: int | None) -> dict[str, Any]:
-        """Parse dynamic 1 or 2 top-left objective boxes (Voidgrubs/Herald/Baron + Dragon)."""
-        strip = self._crop(frame, TOP_LEFT_STRIP)
-        if not self._dirty("top_left", strip, thresh=2.8) and "top_left" in self._cache:
-            return self._cache["top_left"]
+    def _read_obj_timer_retry(self, crop: np.ndarray, max_sec: int = 485) -> tuple[int | None, float, bool]:
+        """Parse M:SS objective timer with multi-threshold retry. Returns (sec, conf, used_retry)."""
+        r0 = self.reader.parse_obj_timer_sec(crop, max_sec=max_sec, thresh=170)
+        if r0.sec is not None and r0.conf >= 0.76:
+            return r0.sec, r0.conf, False
+        best_sec, best_cf = r0.sec, r0.conf
+        for th in (155, 185):
+            rr = self.reader.parse_obj_timer_sec(crop, max_sec=max_sec, thresh=th)
+            if rr.sec is not None and rr.conf > best_cf:
+                best_sec, best_cf = rr.sec, rr.conf
+                if best_cf >= 0.76:
+                    return best_sec, best_cf, True
+        return (best_sec if best_cf >= 0.72 else None), best_cf, True
 
-        # Find vertical dark-bordered objective cards along x in [0..230]
-        # Each card has a bright colored 36x36 icon square (sat > 55, val > 60) optionally followed by a white MM:SS timer.
-        hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
-        gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
-        # Detect dark box spans along x: inside box, rows y=10..44 have dark background (<55) or bright white/colored icon.
-        col_colored = ((hsv[8:46, :, 1] > 45) & (hsv[8:46, :, 2] > 60)).mean(axis=0)
-        # Find contiguous colored icon blocks (each icon is ~30-42px wide!)
-        in_blk = False
-        icon_spans: list[tuple[int, int]] = []
-        s_x = 0
-        for x, val in enumerate(col_colored):
-            if val > 0.25 and not in_blk:
-                s_x = x
-                in_blk = True
-            elif val <= 0.25 and in_blk:
-                if x - s_x >= 18:
-                    icon_spans.append((s_x, x))
-                in_blk = False
-        if in_blk and len(col_colored) - s_x >= 18:
-            icon_spans.append((s_x, len(col_colored)))
+    def _has_obj_timer_digits(self, crop: np.ndarray) -> bool:
+        """Fast check whether an objective timer box contains white M:SS digits."""
+        inner = crop[4:30, 4:47]
+        if inner.size == 0:
+            return False
+        hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+        wfrac = float(((hsv[:, :, 2] >= 170) & (hsv[:, :, 1] <= 55)).mean())
+        return wfrac >= 0.04
 
-        # Build entries: (icon_crop, timer_sec_or_None)
-        parsed_badges: list[tuple[np.ndarray, int | None]] = []
-        for idx, (ix0, ix1) in enumerate(icon_spans[:2]):
-            icon_crop = strip[6:48, ix0:ix1]
-            # Timer sits immediately to the right of the icon up to the next icon (or +66px).
-            tx0 = ix1 + 2
-            tx1 = icon_spans[idx + 1][0] - 4 if idx + 1 < len(icon_spans) else min(strip.shape[1], ix1 + 68)
-            timer_sec: int | None = None
-            if tx1 - tx0 >= 32:
-                t_crop = strip[6:46, tx0:tx1]
-                # Check if bright white timer digits exist
-                t_white = ((cv2.cvtColor(t_crop, cv2.COLOR_BGR2HSV)[:, :, 2] > 165) & (cv2.cvtColor(t_crop, cv2.COLOR_BGR2HSV)[:, :, 1] < 65)).mean()
-                if float(t_white) > 0.04:
-                    t_val, t_conf = self.reader.parse_clock_sec(t_crop, bank="top_bold", mode="white", thresh=155)
-                    if t_val is not None and t_conf >= 0.45:
-                        timer_sec = t_val
-            parsed_badges.append((icon_crop, timer_sec))
+    def _is_obj_timer_bg_dark(self, crop: np.ndarray) -> bool:
+        inner = crop[3:31, 3:48]
+        if inner.size == 0:
+            return False
+        gray = cv2.cvtColor(inner, cv2.COLOR_BGR2GRAY)
+        return float((gray < 70).mean()) >= 0.42
 
-        top_obj_type = "none"
-        top_obj_up = False
-        top_obj_timer: int | None = None
-        dragon_type: str | None = None
-        dragon_up = False
-        dragon_timer: int | None = None
+    def _parse_top_left_objectives(
+        self, frame: np.ndarray, clock_sec: int | None, kl_vis: bool = True
+    ) -> dict[str, Any]:
+        """Parse top-left objective respawn cards using calibrated templates (zero dirty-ROI lag)."""
+        null_out = {
+            "top_obj_type": None,
+            "top_obj_up": False,
+            "top_obj_timer_sec": None,
+            "dragon_next_type": None,
+            "dragon_up": False,
+            "dragon_timer_sec": None,
+            "baron_up": False,
+            "baron_respawn_sec": None,
+            "elder_up": False,
+            "elder_respawn_sec": None,
+            "obj_timers_occluded": True,
+            "obj_timers_second_attempt": False,
+            "obj_timers_check_ok": True,
+            "_obj_needs_recheck": False,
+            "_obj_changed": False,
+            "_obj_slot0_ncc": 0.0,
+            "_obj_slot1_ncc": 0.0,
+        }
+        if not kl_vis or not self._top_obj_tmpls:
+            return null_out
 
-        if len(parsed_badges) >= 2:
-            # Badge 0 = Baron / Herald / Voidgrubs; Badge 1 = Dragon
-            top_obj_type = _classify_left_objective_kind(parsed_badges[0][0], clock_sec)
-            top_obj_timer = parsed_badges[0][1]
-            top_obj_up = top_obj_timer is None
-            dragon_type = _classify_dragon_element(parsed_badges[1][0])
-            dragon_timer = parsed_badges[1][1]
-            dragon_up = dragon_timer is None
-        elif len(parsed_badges) == 1:
-            # Only 1 objective badge visible (e.g. Voidgrubs done & Herald not spawned yet -> only Dragon, or Dragon soul taken -> only Baron!)
-            ic, tmr = parsed_badges[0]
-            kind = _classify_left_objective_kind(ic, clock_sec)
-            if kind == "dragon_only" or _classify_dragon_element(ic) in ("ocean", "infernal", "mountain", "chemtech", "hextech", "cloud"):
-                dragon_type = _classify_dragon_element(ic)
-                dragon_timer = tmr
-                dragon_up = tmr is None
+        # 1) Match Slot 0 (Top Pit: voidgrubs / herald / baron)
+        s0_crop = self._crop(frame, TOP_OBJ_SLOT0_ICON)
+        s0_hsv = cv2.cvtColor(s0_crop, cv2.COLOR_BGR2HSV)
+        s0_purp = float(((s0_hsv[:, :, 0] >= 118) & (s0_hsv[:, :, 0] <= 156) & (s0_hsv[:, :, 1] > 45) & (s0_hsv[:, :, 2] > 45)).mean())
+        best_s0_name, best_s0_ncc = "", -1.0
+        for name, vec in self._top_obj_tmpls.items():
+            sc = _ncc_unit(vec, s0_crop)
+            if sc > best_s0_ncc:
+                best_s0_ncc = sc
+                best_s0_name = name
+        if best_s0_ncc < 0.60 or (best_s0_ncc < 0.65 and s0_purp < 0.35):
+            # Slot 0 occluded (e.g. broadcast banner / replay transition)
+            return null_out
+        top_obj_type = best_s0_name
+
+        # 2) Score calibrated Dragon/Elder templates at BOTH COMPACT and WIDE positions
+        s1c_crop = self._crop(frame, TOP_OBJ_SLOT1_ICON_COMPACT)
+        s1w_crop = self._crop(frame, TOP_OBJ_SLOT1_ICON_WIDE)
+
+        def _score_drag_slot(crop: np.ndarray) -> tuple[str | None, float]:
+            best_el, best_sc = None, -1.0
+            for el, vec in self._drag_tmpls.items():
+                sc = _ncc_unit(vec, crop)
+                if sc > best_sc and _dragon_hsv_compatible(el, crop):
+                    best_sc = sc
+                    best_el = el
+            return best_el, best_sc
+
+        c_el, c_ncc = _score_drag_slot(s1c_crop)
+        w_el, w_ncc = _score_drag_slot(s1w_crop)
+
+        # Check slot-0 timer box
+        s0_t_crop = self._crop(frame, TOP_OBJ_SLOT0_TIMER)
+        s0_has_w = self._has_obj_timer_digits(s0_t_crop)
+        s0_sec, s0_cf, s0_ret = (None, 0.0, False)
+        if s0_has_w:
+            s0_sec, s0_cf, s0_ret = self._read_obj_timer_retry(s0_t_crop, max_sec=485)
+        s0_timer_valid = (s0_sec is not None and s0_cf >= 0.72)
+
+        # Determine COMPACT (top_obj_up=True) vs WIDE (top_obj_up=False)
+        slot1_mode: str
+        dragon_type: str | None
+        best_s1_ncc: float
+        needs_recheck = False
+        used_retry = s0_ret
+
+        if c_ncc >= 0.68 and c_ncc > w_ncc + 0.12 and not s0_timer_valid:
+            slot1_mode = "compact"
+            dragon_type = c_el
+            best_s1_ncc = c_ncc
+        elif w_ncc >= 0.68 and w_ncc > c_ncc + 0.12:
+            slot1_mode = "wide"
+            dragon_type = w_el
+            best_s1_ncc = w_ncc
+        else:
+            # Fallback for unseen element (e.g. Infernal) or occluded/ambiguous frame
+            needs_recheck = True
+            if s0_timer_valid and s0_cf >= 0.75:
+                slot1_mode = "wide"
+                dragon_type = w_el if w_ncc >= 0.60 else _classify_dragon_element(s1w_crop)
+                best_s1_ncc = w_ncc
             else:
-                top_obj_type = kind
-                top_obj_timer = tmr
-                top_obj_up = tmr is None
+                slot1_mode = "compact"
+                dragon_type = c_el if c_ncc >= 0.60 else _classify_dragon_element(s1c_crop)
+                best_s1_ncc = c_ncc
 
-        out = {
+        if slot1_mode == "compact":
+            top_obj_up = True
+            top_obj_timer: int | None = None
+            s1_t_crop = self._crop(frame, TOP_OBJ_SLOT1_TIMER_COMPACT)
+        else:
+            top_obj_up = False
+            top_obj_timer = s0_sec
+            if top_obj_timer is None:
+                needs_recheck = True
+            s1_t_crop = self._crop(frame, TOP_OBJ_SLOT1_TIMER_WIDE)
+
+        # 3) Parse Slot-1 timer (Dragon / Elder)
+        dragon_timer: int | None = None
+        if dragon_type is None:
+            dragon_up = False
+            needs_recheck = True
+        elif not self._has_obj_timer_digits(s1_t_crop):
+            dragon_up = True
+            dragon_timer = None
+        else:
+            d_sec, d_cf, d_ret = self._read_obj_timer_retry(s1_t_crop, max_sec=420)
+            used_retry = used_retry or d_ret
+            if d_sec is not None and d_cf >= 0.72:
+                dragon_up = False
+                dragon_timer = d_sec
+            elif not self._is_obj_timer_bg_dark(s1_t_crop):
+                # Open bright terrain behind UP dragon (no dark timer box!)
+                dragon_up = True
+                dragon_timer = None
+            else:
+                dragon_up = False
+                dragon_timer = None
+                needs_recheck = True
+
+        sig_state = (top_obj_type, top_obj_up, dragon_type, dragon_up)
+        prev_sig = self._cache.get("_last_obj_sig")
+        obj_changed = (sig_state != prev_sig)
+        self._cache["_last_obj_sig"] = sig_state
+
+        return {
             "top_obj_type": top_obj_type,
-            "top_obj_up": top_obj_up,
+            "top_obj_up": bool(top_obj_up),
             "top_obj_timer_sec": top_obj_timer,
             "dragon_next_type": dragon_type,
-            "dragon_up": dragon_up,
+            "dragon_up": bool(dragon_up),
             "dragon_timer_sec": dragon_timer,
+            "baron_up": bool(top_obj_type == "baron" and top_obj_up),
+            "baron_respawn_sec": top_obj_timer if (top_obj_type == "baron" and not top_obj_up) else None,
+            "elder_up": bool(dragon_type == "elder" and dragon_up),
+            "elder_respawn_sec": dragon_timer if (dragon_type == "elder" and not dragon_up) else None,
+            "obj_timers_occluded": False,
+            "obj_timers_second_attempt": bool(used_retry),
+            "obj_timers_check_ok": not needs_recheck,
+            "_obj_needs_recheck": bool(needs_recheck),
+            "_obj_changed": bool(obj_changed),
+            "_obj_slot0_ncc": round(float(best_s0_ncc), 4),
+            "_obj_slot1_ncc": round(float(best_s1_ncc), 4),
         }
-        self._cache["top_left"] = out
-        return out
 
     def extract(self, frame: np.ndarray) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -630,6 +938,58 @@ class TopZoneExtractor:
             out["_baron_blue_bar_p"] = bp["baron_blue_bar_p"]
             out["_baron_red_bar_p"] = bp["baron_red_bar_p"]
 
+        # 2e. Top-HUD Elder Dragon Buff card (Blue left / Red right; normal + compact stacked under Baron)
+        if not kl_vis:
+            out["elder_active_side"] = self._cache.get("elder_active_side")
+            out["elder_buff_sec"] = None
+            out["elder_buff_stacked"] = False
+            out["elder_ncc"] = None
+            out["elder_bar_cyan_frac"] = None
+            out["elder_occluded"] = True
+            out["elder_second_attempt"] = False
+            out["elder_check_ok"] = True
+            out["_elder_changed"] = False
+            out["_elder_blue_bar_c"] = 0.0
+            out["_elder_red_bar_c"] = 0.0
+            out["_elder_blue_bar_edge"] = 0.0
+            out["_elder_red_bar_edge"] = 0.0
+        elif self._elder_norm_gray is None and self._elder_stk_gray is None:
+            out["elder_active_side"] = None
+            out["elder_buff_sec"] = None
+            out["elder_buff_stacked"] = False
+            out["elder_ncc"] = None
+            out["elder_bar_cyan_frac"] = None
+            out["elder_occluded"] = False
+            out["elder_second_attempt"] = False
+            out["elder_check_ok"] = True
+            out["_elder_changed"] = False
+            out["_elder_blue_bar_c"] = 0.0
+            out["_elder_red_bar_c"] = 0.0
+            out["_elder_blue_bar_edge"] = 0.0
+            out["_elder_red_bar_edge"] = 0.0
+        else:
+            eb = self.detect_elder_buff(frame)
+            e_active = eb["elder_active_side"]
+            e_stk = bool(eb["elder_buff_stacked"])
+            prev_e = self._cache.get("elder_active_side")
+            prev_stk = self._cache.get("elder_buff_stacked", False)
+            changed_e = (e_active != prev_e) or (e_stk != prev_stk)
+            self._cache["elder_active_side"] = e_active
+            self._cache["elder_buff_stacked"] = e_stk
+            out["elder_active_side"] = e_active
+            out["elder_buff_sec"] = eb["elder_buff_sec"]
+            out["elder_buff_stacked"] = e_stk
+            out["elder_ncc"] = eb["elder_ncc"]
+            out["elder_bar_cyan_frac"] = eb["elder_bar_cyan_frac"]
+            out["elder_occluded"] = False
+            out["elder_second_attempt"] = False
+            out["elder_check_ok"] = True
+            out["_elder_changed"] = changed_e
+            out["_elder_blue_bar_c"] = eb["elder_blue_bar_c"]
+            out["_elder_red_bar_c"] = eb["elder_red_bar_c"]
+            out["_elder_blue_bar_edge"] = eb["elder_blue_bar_edge"]
+            out["_elder_red_bar_edge"] = eb["elder_red_bar_edge"]
+
         # 3. Team Gold (K) & Global Gold Diff with coin-anchor overlay guard + pill cross-check + candidate retry
         visible, _anchor_ncc = self.is_gold_bar_visible(frame)
         if not visible:
@@ -788,6 +1148,6 @@ class TopZoneExtractor:
             out[key] = list(self._cache.get(key, []))
             out[f"{side}_dragon_count"] = len(out[key])
 
-        # 5. Top-left objectives (Baron/Herald/Grubs + Dragon timers/up)
-        out.update(self._parse_top_left_objectives(frame, out["game_clock_sec"]))
+        # 5. Top-left objectives (Baron/Herald/Grubs + Dragon/Elder timers/up)
+        out.update(self._parse_top_left_objectives(frame, out["game_clock_sec"], kl_vis=kl_vis))
         return out

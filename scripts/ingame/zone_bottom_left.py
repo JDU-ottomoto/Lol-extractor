@@ -1,4 +1,4 @@
-"""Zone 2: Bottom-Left Selected Champion Panel extractor (10 fps with dirty-ROI gating)."""
+"""Zone 2: Bottom-Left Selected Champion Panel extractor (reworked Worlds 2026 1080p, no dirty-ROI lag)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,16 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .layout import BOT_LEFT_PANEL, BOT_LEFT_ROIS, BOT_LEFT_SPELL_RANKS, BOT_LEFT_SPELLS
-from .ocr_digits import DigitReader
+from .layout import (
+    BOT_LEFT_ROIS,
+    BOT_LEFT_SPELLS,
+    BOT_LEFT_SPELL_CD_TEXT,
+    BOT_LEFT_SPELL_RANKS,
+    BOT_LEFT_SPELL_STACKS,
+    BOT_LEFT_SPELL_STACK_OVERHANG_Y,
+    BOT_LEFT_STAT_ICON_ANCHORS,
+)
+from .ocr_digits import PROFILES_DIR, DigitReader
 
 STANDARD_SUMMONERS = (
     "SummonerFlash",
@@ -35,6 +43,11 @@ SUMMONER_SHORT_NAMES = {
     "SummonerBarrier": "Barrier",
     "SummonerBoost": "Cleanse",
 }
+
+FOCUS_STAT_ICON_NCC_MIN = 0.72
+FOCUS_SLOT_KEYS = ("passive", "q", "w", "e", "r", "summ1", "summ2")
+FOCUS_RANK_KEYS = ("q", "w", "e", "r")
+FOCUS_SUMM_KEYS = ("summ1", "summ2")
 
 
 def load_summoner_templates(dd_dir: Path, size: int = 22) -> tuple[list[str], list[np.ndarray], list[np.ndarray]]:
@@ -67,7 +80,6 @@ def match_summoner_icon(
     """Shift-tolerant template match against standard summoner spells (supports Primal Smite hue shift)."""
     if not summ_ids or crop.size == 0:
         return None, 0.0
-    # Ensure crop is at least slightly larger than inner template (size - 4) for shift alignment
     tw = size - 4
     ch, cw = crop.shape[:2]
     if ch < tw + 2 or cw < tw + 2:
@@ -79,7 +91,6 @@ def match_summoner_icon(
         if crop.shape[0] < tb.shape[0] or crop.shape[1] < tb.shape[1]:
             continue
         sb = float(cv2.matchTemplate(crop, tb, cv2.TM_CCOEFF_NORMED).max())
-        # Primal Smite changes hue (green/blue/red) while keeping identical lightning silhouette -> boost gray match!
         if sid == "SummonerSmite":
             sg = float(cv2.matchTemplate(gray_c, tg, cv2.TM_CCOEFF_NORMED).max())
             s = max(sb, sg * 0.92)
@@ -93,53 +104,174 @@ def match_summoner_icon(
     return SUMMONER_SHORT_NAMES.get(best_id, best_id), round(best_s, 3)
 
 
-def _measure_bar_fill(crop: np.ndarray, kind: str) -> tuple[float, str]:
-    """Measure horizontal fill percentage [0, 1] of HP, resource, or XP bar."""
+def match_summoner_icon_masked(
+    crop: np.ndarray,
+    summ_ids: list[str],
+    summ_bgrs: list[np.ndarray],
+    summ_grays: list[np.ndarray],
+    size: int = 28,
+) -> tuple[str | None, float]:
+    """Fast C++ shift-tolerant summoner match masking out the top-right charge badge corner (e.g. Smite '1'/'2')."""
+    if not summ_ids or crop.size == 0:
+        return None, 0.0
+    tw = size - 4
+    ch, cw = crop.shape[:2]
+    if ch < tw + 2 or cw < tw + 2:
+        crop = cv2.resize(crop, (max(cw, tw + 4), max(ch, tw + 4)), interpolation=cv2.INTER_AREA)
+    gray_c = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    best_id: str | None = None
+    best_s = -1.0
+    for sid, tb, tg in zip(summ_ids, summ_bgrs, summ_grays):
+        mh, mw = tb.shape[:2]
+        if crop.shape[0] < mh or crop.shape[1] < mw:
+            continue
+        m_bgr = np.ones((mh, mw, 3), dtype=np.uint8)
+        m_bgr[:min(9, mh // 2), max(0, mw - 10):, :] = 0
+        res_b = cv2.matchTemplate(crop, tb, cv2.TM_CCOEFF_NORMED, mask=m_bgr)
+        sb = float(np.clip(np.where(np.isfinite(res_b), res_b, -1.0).max(), -1.0, 1.0)) if res_b.size else -1.0
+        if sid == "SummonerSmite":
+            m_gray = m_bgr[:, :, 0]
+            res_g = cv2.matchTemplate(gray_c, tg, cv2.TM_CCOEFF_NORMED, mask=m_gray)
+            sg = float(np.clip(np.where(np.isfinite(res_g), res_g, -1.0).max(), -1.0, 1.0)) if res_g.size else -1.0
+            s = max(sb, sg * 0.94)
+        else:
+            s = sb
+        if s > best_s:
+            best_s = s
+            best_id = sid
+    if best_id is None or best_s < 0.42:
+        return None, round(max(0.0, best_s), 3)
+    return SUMMONER_SHORT_NAMES.get(best_id, best_id), round(best_s, 3)
+
+
+def measure_focus_hp_fill(crop: np.ndarray) -> tuple[float, bool]:
+    """Measure green HP bar fill ratio [0, 1] and whether a white shield segment is visible."""
+    if crop.size == 0:
+        return 0.0, False
+    # Trim 2px outer border so vertical box edges don't skew fill
+    inner = crop[:, 2:-2] if crop.shape[1] > 6 else crop
+    hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    # Bright green HP fill (ignore red recent-damage tail!)
+    col_green = ((h >= 38) & (h <= 88) & (s > 85) & (v > 80)).mean(axis=0) > 0.25
+    # Shield overlay: bright desaturated white/gray pixels filling significant vertical bar height
+    col_shield = ((s < 40) & (v > 180)).mean(axis=0) > 0.55
+    has_shield = bool(col_shield.sum() >= 3)
+    green_cols = np.where(col_green)[0]
+    if len(green_cols) == 0:
+        return 0.0, has_shield
+    return round(float((green_cols[-1] + 1) / inner.shape[1]), 4), has_shield
+
+
+def measure_focus_resource_fill(crop: np.ndarray, res_type: str) -> float:
+    """Measure blue Mana or yellow Energy horizontal fill ratio [0, 1]."""
+    if crop.size == 0 or res_type not in ("mana", "energy"):
+        return 0.0
+    inner = crop[:, 2:-2] if crop.shape[1] > 6 else crop
+    hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    if res_type == "mana":
+        mask = (h >= 94) & (h <= 128) & (s > 85) & (v > 75)
+    else:
+        mask = (h >= 18) & (h <= 38) & (s > 95) & (v > 110)
+    cols = np.where(mask.mean(axis=0) > 0.22)[0]
+    if len(cols) == 0:
+        return 0.0
+    return round(float((cols[-1] + 1) / inner.shape[1]), 4)
+
+
+def measure_focus_xp_fill(crop: np.ndarray) -> float:
+    """Measure purple XP bar fill ratio [0, 1] across BOT_LEFT_ROIS['xp_bar']."""
+    if crop.size == 0:
+        return 0.0
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    if kind == "hp":
-        # Bright green HP bar (or white text over green bar)
-        col_on = ((h >= 38) & (h <= 90) & (s > 90) & (v > 80)).mean(axis=0) > 0.25
-        # Include white text columns sitting inside the green bar
-        col_white = ((s < 55) & (v > 170)).mean(axis=0) > 0.15
-        on = col_on | col_white
-        if not on.any():
-            return 0.0, "hp"
-        # Fill extends from left edge to rightmost green pixel!
-        green_cols = np.where(col_on)[0]
-        if len(green_cols) == 0:
-            return 0.0, "hp"
-        return round(float((green_cols[-1] + 1) / crop.shape[1]), 4), "hp"
-
-    if kind == "xp":
-        purple_cols = np.where(((h >= 130) & (h <= 165) & (s > 85) & (v > 70)).mean(axis=0) > 0.25)[0]
-        if len(purple_cols) == 0:
-            return 0.0, "xp"
-        return round(float((purple_cols[-1] + 1) / crop.shape[1]), 4), "xp"
-
-    # Resource bar: classify mana (blue), energy (yellow), fury/rage (red/orange), or none
-    blue_m = (h >= 92) & (h <= 130) & (s > 85) & (v > 70)
-    yellow_m = (h >= 18) & (h <= 38) & (s > 90) & (v > 90)
-    red_m = ((h <= 14) | (h >= 166)) & (s > 100) & (v > 80)
-    counts = [("mana", blue_m), ("energy", yellow_m), ("fury", red_m)]
-    rtype, best_m = max(counts, key=lambda kv: int(kv[1].sum()))
-    if int(best_m.sum()) < 10:
-        return 0.0, "none"
-    cols = np.where(best_m.mean(axis=0) > 0.22)[0]
+    cols = np.where(((h >= 128) & (h <= 166) & (s > 80) & (v > 75)).mean(axis=0) > 0.25)[0]
     if len(cols) == 0:
-        return 0.0, rtype
-    return round(float((cols[-1] + 1) / crop.shape[1]), 4), rtype
+        return 0.0
+    return round(float((cols[-1] + 1) / crop.shape[1]), 4)
+
+
+def extract_focus_stat_icon_strip(frame: np.ndarray) -> np.ndarray:
+    """Extract combined 31x55 BGR stat-icon anchor strip from full 1920x1080 frame."""
+    (lx0, ly0, lx1, ly1), (rx0, ry0, rx1, ry1) = BOT_LEFT_STAT_ICON_ANCHORS
+    return np.hstack([frame[ly0:ly1, lx0:lx1], frame[ry0:ry1, rx0:rx1]])
+
+
+def _select_best_frac_candidate(
+    cur: int | None,
+    mx: int | None,
+    cur_cands: tuple[int, ...],
+    mx_cands: tuple[int, ...],
+    bar_pct: float,
+    lo_max: int,
+    hi_max: int,
+    allow_shield: bool = False,
+) -> tuple[int | None, int | None, bool]:
+    """Validate primary (cur, mx) against visual bar fill; fall back to candidates if needed."""
+    def _ok(c: int, m: int) -> bool:
+        if not (lo_max <= m <= hi_max and 0 <= c <= m):
+            return False
+        if c == 0:
+            return bar_pct <= 0.06
+        ratio = c / float(m)
+        if abs(ratio - bar_pct) <= 0.18:
+            return True
+        if allow_shield and ratio >= bar_pct - 0.18:
+            return True
+        return False
+
+    if cur is not None and mx is not None and _ok(cur, mx):
+        return cur, mx, True
+    best_pair: tuple[int, int] | None = None
+    best_err = 999.0
+    for c in cur_cands:
+        for m in mx_cands:
+            if _ok(c, m):
+                err = abs((c / float(m)) - bar_pct) if m > 0 else 1.0
+                if err < best_err:
+                    best_err = err
+                    best_pair = (c, m)
+    if best_pair is not None:
+        return best_pair[0], best_pair[1], True
+    return None, None, False
 
 
 class BottomLeftZoneExtractor:
-    """Extracts Zone 2 (bottom-left selected champion) at 10 fps with dirty-ROI gating."""
+    """Extracts Zone 2 (bottom-left selected champion) at full 10fps with zero dirty-ROI lag."""
 
-    def __init__(self, reader: DigitReader, dd_dir: Path, roster_champ_ids: list[str]) -> None:
+    def __init__(
+        self,
+        reader: DigitReader,
+        dd_dir: Path,
+        roster_champ_ids: list[str],
+        profile_dir: Path | None = None,
+    ) -> None:
         self.reader = reader
         self.dd_dir = dd_dir
         self.roster_champ_ids = roster_champ_ids
+        self.profile_dir = profile_dir or PROFILES_DIR
 
-        # Precompute portrait templates for ONLY the 10 draft champions (instant ~100% matching!)
+        # 1) Static 31x55 stat-icon anchor template (rejects hidden HUD & team-stat popups!)
+        self.stat_icons_gray: np.ndarray | None = None
+        self.stat_icons_bgr: np.ndarray | None = None
+        anc_p = self.profile_dir / "focus_anchors.npz"
+        if anc_p.exists():
+            with np.load(str(anc_p)) as arrs:
+                if "stat_icons_gray" in arrs.files:
+                    self.stat_icons_gray = arrs["stat_icons_gray"].copy()
+                if "stat_icons_bgr" in arrs.files:
+                    self.stat_icons_bgr = arrs["stat_icons_bgr"].copy()
+
+        # 2) Masked 44x44 portrait templates for the 10 draft champions (excludes border & level badge!)
+        pmask = np.ones((44, 44), dtype=bool)
+        pmask[:3, :] = False
+        pmask[-3:, :] = False
+        pmask[:, :3] = False
+        pmask[:, -3:] = False
+        pmask[28:, 26:] = False
+        self._portrait_mask = pmask
+
         self.champ_ids: list[str] = []
         vecs = []
         for cid in roster_champ_ids:
@@ -149,166 +281,295 @@ class BottomLeftZoneExtractor:
             im = cv2.imread(str(p))
             if im is None:
                 continue
-            im = cv2.resize(im, (40, 40), interpolation=cv2.INTER_AREA)
-            # Avoid bottom-right corner where the level badge sits!
-            v = im[3:30, 3:36].astype(np.float32).ravel()
+            im = cv2.resize(im, (44, 44), interpolation=cv2.INTER_AREA)
+            v = im[pmask].astype(np.float32).ravel()
             v -= v.mean()
             v /= float(np.linalg.norm(v)) + 1e-6
             self.champ_ids.append(cid)
             vecs.append(v)
         self.champ_mat = np.stack(vecs, axis=0) if vecs else np.zeros((0, 1), dtype=np.float32)
 
-        # Summoner spell templates
+        # 3) Summoner spell templates (standard + Unleashed Teleport check if present)
         self.summ_ids, self.summ_bgrs, self.summ_grays = load_summoner_templates(dd_dir, size=28)
 
-        # Precompute reference mean saturation/brightness of each draft champion's Q/W/E/R/Passive icons
-        self.spell_ref_sat: dict[tuple[str, str], float] = {}
+        # 4) Data Dragon champion partype (mana / energy / other) & lower-center spell reference HSV
+        self.champ_partype: dict[str, str] = {}
+        self.spell_ref_stats: dict[tuple[str, str], tuple[float, float]] = {}
         full_p = dd_dir / "championFull.json"
         if full_p.exists():
             full_data = json.loads(full_p.read_text(encoding="utf-8"))["data"]
             for cid in roster_champ_ids:
                 cinfo = full_data.get(cid) or {}
+                pt_raw = str(cinfo.get("partype") or "").strip().lower()
+                if pt_raw == "mana":
+                    self.champ_partype[cid] = "mana"
+                elif pt_raw == "energy":
+                    self.champ_partype[cid] = "energy"
+                else:
+                    self.champ_partype[cid] = "other"
+
                 p_fn = ((cinfo.get("passive") or {}).get("image") or {}).get("full")
                 if p_fn and (dd_dir / "passives" / p_fn).exists():
                     im = cv2.imread(str(dd_dir / "passives" / p_fn))
                     if im is not None:
-                        self.spell_ref_sat[(cid, "passive")] = float(cv2.cvtColor(im, cv2.COLOR_BGR2HSV)[:, :, 1].mean())
+                        im30 = cv2.resize(im, (30, 30), interpolation=cv2.INTER_AREA)
+                        ihsv = cv2.cvtColor(im30[8:25, 4:24], cv2.COLOR_BGR2HSV)
+                        self.spell_ref_stats[(cid, "passive")] = (float(ihsv[:, :, 2].mean()), float(ihsv[:, :, 1].mean()))
                 for sk, sp in zip(("q", "w", "e", "r"), cinfo.get("spells", [])):
                     fn = (sp.get("image") or {}).get("full")
                     if fn and (dd_dir / "spells" / fn).exists():
                         im = cv2.imread(str(dd_dir / "spells" / fn))
                         if im is not None:
-                            self.spell_ref_sat[(cid, sk)] = float(cv2.cvtColor(im, cv2.COLOR_BGR2HSV)[:, :, 1].mean())
+                            im30 = cv2.resize(im, (30, 30), interpolation=cv2.INTER_AREA)
+                            ihsv = cv2.cvtColor(im30[8:25, 4:24], cv2.COLOR_BGR2HSV)
+                            self.spell_ref_stats[(cid, sk)] = (float(ihsv[:, :, 2].mean()), float(ihsv[:, :, 1].mean()))
 
-        self._prev_panel_sig: np.ndarray | None = None
-        self._last_out: dict[str, Any] | None = None
-
-    def _crop(self, frame: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray:
+    @staticmethod
+    def _crop(frame: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray:
         x0, y0, x1, y1 = box
         return frame[y0:y1, x0:x1]
 
-    def _match_selected_champ(self, portrait: np.ndarray) -> tuple[str | None, float]:
-        if len(self.champ_ids) == 0 or portrait.size == 0:
-            return None, 0.0
-        im = cv2.resize(portrait, (40, 40), interpolation=cv2.INTER_AREA)
-        v = im[3:30, 3:36].astype(np.float32).ravel()
-        v -= v.mean()
-        denom = float(np.linalg.norm(v))
-        if denom < 1e-4:
-            return None, 0.0
-        v /= denom
-        sims = self.champ_mat @ v
-        bi = int(np.argmax(sims))
-        score = float(sims[bi])
-        if score < 0.38:
-            return None, round(score, 3)
-        return self.champ_ids[bi], round(score, 3)
+    def is_focus_panel_visible(self, frame: np.ndarray) -> tuple[bool, float]:
+        """Check static 31x55 stat-icon anchor NCC (scores ~0.99 on live panel vs <0.05 on popups/hidden)."""
+        if self.stat_icons_gray is None:
+            # Fallback if uncalibrated
+            p = frame[865:920, 171:265]
+            return float((cv2.cvtColor(p, cv2.COLOR_BGR2GRAY) < 60).mean()) >= 0.45, 0.0
+        strip = extract_focus_stat_icon_strip(frame)
+        sg = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+        if sg.shape != self.stat_icons_gray.shape:
+            return False, 0.0
+        ncc = float(cv2.matchTemplate(sg, self.stat_icons_gray, cv2.TM_CCOEFF_NORMED)[0, 0])
+        if not np.isfinite(ncc):
+            return False, 0.0
+        return ncc >= FOCUS_STAT_ICON_NCC_MIN, round(ncc, 4)
 
-    def _parse_spell_cd(self, crop: np.ndarray, cid: str | None, skey: str) -> tuple[bool, float | None]:
-        """Detect whether a 30x30 spell/summoner icon is on CD and read remaining CD seconds."""
-        inner = crop[3:-3, 3:-3]
+    def _match_selected_champ(self, frame: np.ndarray) -> tuple[str | None, float, float]:
+        """Shift-tolerant masked cosine portrait match across the 10 draft champions."""
+        if len(self.champ_ids) == 0:
+            return None, 0.0, 0.0
+        px0, py0, px1, py1 = BOT_LEFT_ROIS["portrait"]
+        H, W = frame.shape[:2]
+        best_cid: str | None = None
+        best_s = -1.0
+        best_mg = 0.0
+        pmask = self._portrait_mask
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                x0, y0, x1, y1 = px0 + dx, py0 + dy, px1 + dx, py1 + dy
+                if x0 < 0 or y0 < 0 or x1 > W or y1 > H:
+                    continue
+                im = cv2.resize(frame[y0:y1, x0:x1], (44, 44), interpolation=cv2.INTER_AREA)
+                v = im[pmask].astype(np.float32).ravel()
+                v -= v.mean()
+                denom = float(np.linalg.norm(v))
+                if denom < 1e-4:
+                    continue
+                v /= denom
+                sims = self.champ_mat @ v
+                order = np.argsort(sims)[::-1]
+                s1 = float(sims[order[0]])
+                s2 = float(sims[order[1]]) if len(order) > 1 else -1.0
+                if s1 > best_s:
+                    best_s = s1
+                    best_mg = s1 - s2
+                    best_cid = self.champ_ids[int(order[0])]
+        if best_cid is None or best_s < 0.45 or best_mg < 0.08:
+            return None, round(max(0.0, best_s), 3), round(max(0.0, best_mg), 3)
+        return best_cid, round(best_s, 3), round(best_mg, 3)
+
+    def _parse_spell_stacks(self, frame: np.ndarray, skey: str) -> int | None:
+        """Read top-right corner stack/charge badge ONLY when pure-black overhang y=931..934 contains white pixels."""
+        sx0, _, sx1, _ = BOT_LEFT_SPELLS[skey]
+        oh_y0, _ = BOT_LEFT_SPELL_STACK_OVERHANG_Y
+        # Strictly inspect the 3 pure-black rows (931..934) above the icon border so white helmet/weapon art
+        # inside y=934..935 (e.g. JarvanIV R) never false-triggers a stack badge!
+        oh = frame[oh_y0:oh_y0 + 3, sx0:sx1]
+        if oh.size == 0:
+            return None
+        oh_hsv = cv2.cvtColor(oh, cv2.COLOR_BGR2HSV)
+        oh_cnt = int(((oh_hsv[:, :, 2] >= 150) & (oh_hsv[:, :, 1] <= 65)).sum())
+        if oh_cnt < 8:
+            return None
+        st_crop = self._crop(frame, BOT_LEFT_SPELL_STACKS[skey])
+        rd = self.reader.parse_focus_stack(st_crop)
+        if rd.val is not None and rd.conf >= 0.55 and rd.val >= 1:
+            return rd.val
+        return None
+
+    def _parse_spell_cd(
+        self,
+        frame: np.ndarray,
+        cid: str | None,
+        skey: str,
+        rank: int | None = None,
+    ) -> tuple[bool, float | None, float]:
+        """Detect cooldown on lower-center interior [940:958, x0+3:x1-3] and read CD from y=940..955."""
+        if skey in FOCUS_RANK_KEYS and rank == 0:
+            return False, 0.0, 1.0
+        sx0, _, sx1, _ = BOT_LEFT_SPELLS[skey]
+        inner = frame[940:958, sx0 + 3:sx1 - 3]
+        if inner.size == 0:
+            return False, 0.0, 0.0
         hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
         mean_v = float(hsv[:, :, 2].mean())
         mean_s = float(hsv[:, :, 1].mean())
-        # Check for crisp bright white CD digits across the center of the icon!
-        cd_val, cd_conf = self.reader.parse_float(crop[4:-2, 1:-1], bank="stat_tiny", mode="white_strict", thresh=185, min_h=5)
-        # Filter out false 1-digit reads on bright ready icons (e.g. Smite '1' charge badge at top-right!)
-        # Real CD overlay darkens the icon noticeably (mean_v < 115 or mean_s < 0.6 * ref_sat) AND/OR shows radial sweep!
-        ref_sat = self.spell_ref_sat.get((cid, skey), 110.0) if cid else 110.0
-        is_dim = mean_v < 95.0 or (ref_sat > 55.0 and mean_s < ref_sat * 0.52 and mean_v < 125.0)
-        # Check radial white sweep line (vertical white pixels in upper half)
-        white_top = ((hsv[:12, :, 2] > 200) & (hsv[:12, :, 1] < 45)).sum()
-        has_cd_text = (cd_val is not None and cd_conf >= 0.58 and cd_val <= 360.0)
+        has_ref = cid is not None and (cid, skey) in self.spell_ref_stats
+        ref_v, ref_s = self.spell_ref_stats.get((cid, skey), (145.0, 110.0)) if has_ref else (145.0, 110.0)
+        v_ratio = mean_v / max(ref_v, 35.0)
+        s_ratio = mean_s / max(ref_s, 25.0)
+
+        cd_val, cd_conf, _ = self.reader.parse_focus_cd(self._crop(frame, BOT_LEFT_SPELL_CD_TEXT[skey]))
+        has_cd_text = (cd_val is not None and cd_conf >= 0.58)
+        # Radial white sweep check in upper-center of icon interior
+        white_sweep = int(((hsv[:10, :, 2] > 200) & (hsv[:10, :, 1] < 45)).sum()) >= 5
+        # Relative dimming gate: NEVER trigger on naturally dark ready icons (Corki/Olaf passive, Gnar/Vi W!)
+        if has_ref:
+            is_dim = (v_ratio < 0.65) or (ref_s > 55.0 and s_ratio < 0.50 and v_ratio < 0.78)
+        else:
+            is_dim = mean_v < 95.0
+
         if is_dim and has_cd_text:
-            return True, round(cd_val, 1)
-        if is_dim and white_top >= 4:
-            return True, round(cd_val, 1) if has_cd_text else None
-        if is_dim and mean_v < 68.0:
-            return True, round(cd_val, 1) if has_cd_text else None
-        return False, 0.0
+            return True, round(cd_val, 1), cd_conf
+        if is_dim and (white_sweep or (v_ratio < 0.45 if has_ref else mean_v < 65.0)):
+            return True, (round(cd_val, 1) if has_cd_text else None), cd_conf
+        return False, 0.0, 1.0
 
     def extract(self, frame: np.ndarray) -> dict[str, Any]:
-        panel = self._crop(frame, BOT_LEFT_PANEL)
-        # Check if selected champion panel is actually visible (dark green-black background box)
-        if float((cv2.cvtColor(panel[45:115, 65:265], cv2.COLOR_BGR2GRAY) < 70).mean()) < 0.45:
-            return {"selected_champ": None}
+        visible, stat_ncc = self.is_focus_panel_visible(frame)
+        if not visible:
+            return {
+                "focus_visible": False,
+                "focus_occluded": True,
+                "selected_champ": None,
+                "_focus_stat_ncc": stat_ncc,
+                "_focus_needs_stage2": False,
+            }
 
-        sig = cv2.resize(panel, (36, 20), interpolation=cv2.INTER_AREA).astype(np.int16)
-        if self._prev_panel_sig is not None and self._last_out is not None:
-            if float(np.abs(sig - self._prev_panel_sig).mean()) < 1.8:
-                return dict(self._last_out)
-        self._prev_panel_sig = sig
-
-        cid, cconf = self._match_selected_champ(self._crop(frame, BOT_LEFT_ROIS["portrait"]))
+        cid, cconf, cmg = self._match_selected_champ(frame)
         if cid is None:
-            return {"selected_champ": None}
+            return {
+                "focus_visible": True,
+                "focus_occluded": False,
+                "selected_champ": None,
+                "selected_champ_conf": cconf,
+                "_focus_stat_ncc": stat_ncc,
+                "_focus_needs_stage2": True,
+            }
 
-        lvl, _ = self.reader.parse_int(self._crop(frame, BOT_LEFT_ROIS["level"]), bank="stat_tiny", mode="white_strict", thresh=165, min_h=5)
-        if lvl is not None and not (1 <= lvl <= 18):
-            lvl = None
+        needs_s2 = False
 
+        # Level (1..20 for Worlds 2026 top-lane quest!)
+        lv_rd = self.reader.parse_focus_level(self._crop(frame, BOT_LEFT_ROIS["level"]))
+        lvl = lv_rd.val
+        if lvl is None or lv_rd.conf < 0.65:
+            needs_s2 = True
+
+        # HP Bar
         hp_crop = self._crop(frame, BOT_LEFT_ROIS["hp_bar"])
-        hp_pct, _ = _measure_bar_fill(hp_crop, "hp")
-        hp_frac, _ = self.reader.parse_fraction(hp_crop, bank="hud_small", bar_kind="hp")
-        # Cross-check parsed HP fraction against visual green bar ratio (reject garbled reads like 14/1544 when bar is 100%!)
-        if hp_frac and (hp_frac[1] > 12000 or abs((hp_frac[0] / max(hp_frac[1], 1)) - hp_pct) > 0.22):
-            hp_frac = None
+        hp_bar_pct, has_shield = measure_focus_hp_fill(hp_crop)
+        hp_rd = self.reader.parse_focus_fraction(hp_crop, lo_max=200, hi_max=12000, is_hp=True)
+        hp_cur, hp_max, hp_ok = _select_best_frac_candidate(
+            hp_rd.cur, hp_rd.mx, hp_rd.cur_cands, hp_rd.mx_cands,
+            hp_bar_pct, 200, 12000, allow_shield=has_shield,
+        )
+        if not hp_ok or hp_rd.conf < 0.65 or hp_rd.min_margin < 0.06:
+            needs_s2 = True
+        hp_pct = round(float(hp_cur) / float(hp_max), 4) if (hp_cur is not None and hp_max) else hp_bar_pct
 
-        res_crop = self._crop(frame, BOT_LEFT_ROIS["resource_bar"])
-        res_pct, res_type = _measure_bar_fill(res_crop, "resource")
-        res_frac, _ = self.reader.parse_fraction(res_crop, bank="hud_small", bar_kind="resource")
-        if res_frac and (res_frac[1] > 8000 or (res_type != "none" and abs((res_frac[0] / max(res_frac[1], 1)) - res_pct) > 0.22)):
-            res_frac = None
+        # Resource Bar (Data Dragon partype: mana / energy / other)
+        res_type = self.champ_partype.get(cid, "other")
+        res_cur: int | None = None
+        res_max: int | None = None
+        res_pct: float | None = None
+        res_bar_pct: float | None = None
+        if res_type in ("mana", "energy"):
+            res_crop = self._crop(frame, BOT_LEFT_ROIS["resource_bar"])
+            res_bar_pct = measure_focus_resource_fill(res_crop, res_type)
+            lo_m, hi_m = (100, 300) if res_type == "energy" else (50, 8000)
+            res_rd = self.reader.parse_focus_fraction(res_crop, lo_max=lo_m, hi_max=hi_m, is_hp=False)
+            res_cur, res_max, res_ok = _select_best_frac_candidate(
+                res_rd.cur, res_rd.mx, res_rd.cur_cands, res_rd.mx_cands,
+                res_bar_pct, lo_m, hi_m, allow_shield=False,
+            )
+            if not res_ok or res_rd.conf < 0.65 or res_rd.min_margin < 0.06:
+                needs_s2 = True
+            res_pct = round(float(res_cur) / float(res_max), 4) if (res_cur is not None and res_max) else res_bar_pct
 
-        xp_pct, _ = _measure_bar_fill(self._crop(frame, BOT_LEFT_ROIS["xp_bar"]), "xp")
+        # XP Bar
+        xp_pct = measure_focus_xp_fill(self._crop(frame, BOT_LEFT_ROIS["xp_bar"]))
 
-        ad, _ = self.reader.parse_int(self._crop(frame, BOT_LEFT_ROIS["ad"]), bank="stat_tiny", mode="bright", thresh=115, min_h=6)
-        ap, _ = self.reader.parse_int(self._crop(frame, BOT_LEFT_ROIS["ap"]), bank="stat_tiny", mode="bright", thresh=115, min_h=6)
-        armor, _ = self.reader.parse_int(self._crop(frame, BOT_LEFT_ROIS["armor"]), bank="stat_tiny", mode="bright", thresh=115, min_h=6)
-        mr, _ = self.reader.parse_int(self._crop(frame, BOT_LEFT_ROIS["mr"]), bank="stat_tiny", mode="bright", thresh=115, min_h=6)
-        # Attack speed is always formatted X.XX (e.g. 0.76, 1.00, 1.45); reading 3 digits & dividing by 100 is rock-solid!
-        as_raw, _ = self.reader.parse_int(self._crop(frame, BOT_LEFT_ROIS["attack_speed"]), bank="stat_tiny", mode="bright", thresh=115, min_h=5)
-        atk_spd = round(as_raw / 100.0, 2) if (as_raw is not None and 40 <= as_raw <= 350) else None
-        mv_spd, _ = self.reader.parse_int(self._crop(frame, BOT_LEFT_ROIS["move_speed"]), bank="stat_tiny", mode="bright", thresh=115, min_h=6)
+        # 6 Stats (AD, AP, Armor, MR, AS, MS)
+        ad_rd = self.reader.parse_focus_stat_int(self._crop(frame, BOT_LEFT_ROIS["ad"]), lo=0, hi=1500)
+        ap_rd = self.reader.parse_focus_stat_int(self._crop(frame, BOT_LEFT_ROIS["ap"]), lo=0, hi=2000)
+        ar_rd = self.reader.parse_focus_stat_int(self._crop(frame, BOT_LEFT_ROIS["armor"]), lo=0, hi=1200)
+        mr_rd = self.reader.parse_focus_stat_int(self._crop(frame, BOT_LEFT_ROIS["mr"]), lo=0, hi=800)
+        as_val, as_cf, as_mg = self.reader.parse_focus_as(self._crop(frame, BOT_LEFT_ROIS["attack_speed"]))
+        ms_rd = self.reader.parse_focus_stat_int(self._crop(frame, BOT_LEFT_ROIS["move_speed"]), lo=0, hi=1500)
+
+        for srd in (ad_rd, ap_rd, ar_rd, mr_rd, ms_rd):
+            if srd.val is None or srd.conf < 0.65 or srd.min_margin < 0.08:
+                needs_s2 = True
+        if as_val is None or as_cf < 0.65 or as_mg < 0.08:
+            needs_s2 = True
 
         out: dict[str, Any] = {
+            "focus_visible": True,
+            "focus_occluded": False,
             "selected_champ": cid,
             "selected_champ_conf": cconf,
             "selected_level": lvl,
-            "selected_hp_cur": hp_frac[0] if hp_frac else None,
-            "selected_hp_max": hp_frac[1] if hp_frac else None,
+            "selected_hp_cur": hp_cur,
+            "selected_hp_max": hp_max,
             "selected_hp_pct": hp_pct,
             "selected_res_type": res_type,
-            "selected_res_cur": res_frac[0] if res_frac else None,
-            "selected_res_max": res_frac[1] if res_frac else None,
+            "selected_res_cur": res_cur,
+            "selected_res_max": res_max,
             "selected_res_pct": res_pct,
             "selected_xp_pct": xp_pct,
-            "selected_ad": ad,
-            "selected_ap": ap,
-            "selected_armor": armor,
-            "selected_mr": mr,
-            "selected_as": atk_spd,
-            "selected_ms": mv_spd,
+            "selected_ad": ad_rd.val,
+            "selected_ap": ap_rd.val,
+            "selected_armor": ar_rd.val,
+            "selected_mr": mr_rd.val,
+            "selected_as": as_val,
+            "selected_ms": ms_rd.val,
+            "_focus_stat_ncc": stat_ncc,
+            "_focus_hp_bar_pct": hp_bar_pct,
+            "_focus_res_bar_pct": res_bar_pct,
+            "_focus_champ_mg": cmg,
         }
 
-        # Spell ranks & CDs (Passive, Q, W, E, R)
+        # Spell ranks (Q, W, E, R), corner stacks/charges & cooldowns (Passive, Q, W, E, R)
+        ranks: dict[str, int | None] = {}
+        for sk in FOCUS_RANK_KEYS:
+            rk_rd = self.reader.parse_focus_rank(
+                self._crop(frame, BOT_LEFT_SPELL_RANKS[sk]),
+                max_rank=(3 if sk == "r" else 5),
+            )
+            ranks[sk] = rk_rd.val
+            out[f"selected_{sk}_rank"] = rk_rd.val
+            if rk_rd.val is None or rk_rd.conf < 0.65:
+                needs_s2 = True
+
         for sk in ("passive", "q", "w", "e", "r"):
-            on_cd, cd_sec = self._parse_spell_cd(self._crop(frame, BOT_LEFT_SPELLS[sk]), cid, sk)
+            stacks = self._parse_spell_stacks(frame, sk)
+            on_cd, cd_sec, _ = self._parse_spell_cd(frame, cid, sk, rank=ranks.get(sk))
             out[f"selected_{sk}_on_cd"] = on_cd
             out[f"selected_{sk}_cd_sec"] = cd_sec
-            if sk in BOT_LEFT_SPELL_RANKS:
-                rk, _ = self.reader.parse_int(self._crop(frame, BOT_LEFT_SPELL_RANKS[sk]), bank="stat_tiny", mode="white_strict", thresh=165, min_h=6)
-                out[f"selected_{sk}_rank"] = rk if (rk is not None and 0 <= rk <= 5) else None
+            out[f"selected_{sk}_stacks"] = stacks
 
-        # Summoner spells & CDs
-        for sk in ("summ1", "summ2"):
+        # Summoner spells, charges & CDs
+        for sk in FOCUS_SUMM_KEYS:
             x0, y0, x1, y1 = BOT_LEFT_SPELLS[sk]
-            scrop = self._crop(frame, (x0 - 2, y0 - 2, x1 + 2, y1 + 2))
-            sname, _ = match_summoner_icon(scrop, self.summ_ids, self.summ_bgrs, self.summ_grays, size=28)
-            on_cd, cd_sec = self._parse_spell_cd(self._crop(frame, BOT_LEFT_SPELLS[sk]), None, sk)
+            scrop = self._crop(frame, (max(0, x0 - 1), max(0, y0 - 1), min(frame.shape[1], x1 + 1), min(frame.shape[0], y1 + 1)))
+            sname, sconf = match_summoner_icon_masked(scrop, self.summ_ids, self.summ_bgrs, self.summ_grays, size=28)
+            stacks = self._parse_spell_stacks(frame, sk)
+            on_cd, cd_sec, _ = self._parse_spell_cd(frame, None, sk, rank=None)
             out[f"selected_{sk}_id"] = sname
             out[f"selected_{sk}_on_cd"] = on_cd
             out[f"selected_{sk}_cd_sec"] = cd_sec
+            out[f"selected_{sk}_stacks"] = stacks
+            out[f"_focus_{sk}_conf"] = sconf
 
-        self._last_out = out
+        out["_focus_needs_stage2"] = needs_s2
         return out
