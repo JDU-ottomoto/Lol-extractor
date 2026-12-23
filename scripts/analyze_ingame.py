@@ -108,7 +108,7 @@ def probe_hwaccel(video: Path, preferred: str = "auto") -> str:
     """Verify which ffmpeg hardware decoder works cleanly on this video (fallback to CPU if none)."""
     if preferred == "none":
         return "none"
-    order = ["d3d12va", "cuda", "d3d11va"] if preferred == "auto" else [preferred, "d3d12va", "d3d11va", "cuda"]
+    order = ["cuda", "d3d12va", "d3d11va"] if preferred == "auto" else [preferred, "cuda", "d3d12va", "d3d11va"]
     seen: set[str] = set()
     for hw in order:
         if hw in seen or hw == "none":
@@ -149,6 +149,17 @@ def render_progress_bar(done: int, total: int, elapsed: float, prefix: str = "")
 # Worker: Single-Pass 10fps Full 4-Zone + Bars Chunk Extractor
 # ---------------------------------------------------------------------------
 
+def _read_frame_into(stream: Any, mv: memoryview, frame_bytes: int) -> bool:
+    """Read exactly one rawvideo frame into a reusable buffer without allocating or copying."""
+    got = 0
+    while got < frame_bytes:
+        n = stream.readinto(mv[got:])
+        if not n:
+            return False
+        got += n
+    return True
+
+
 def _process_chunk_worker(
     args_tuple: tuple,
 ) -> tuple[
@@ -176,7 +187,11 @@ def _process_chunk_worker(
         dd_dir_str,
         progress_queue,
         capture_targets,
+        need_scale,
     ) = args_tuple
+
+    # Avoid thread oversubscription across parallel worker processes
+    cv2.setNumThreads(1)
 
     video = Path(video_str)
     dd_dir = Path(dd_dir_str)
@@ -186,11 +201,12 @@ def _process_chunk_worker(
     cmd = ["ffmpeg", "-v", "error"]
     if hwaccel and hwaccel != "none":
         cmd += ["-hwaccel", hwaccel]
+    vf = f"fps={fps:.4f},scale={BASE_W}:{BASE_H}" if need_scale else f"fps={fps:.4f}"
     cmd += [
         "-ss", f"{max(0.0, start_sec):.3f}",
         "-t", f"{dur:.3f}",
         "-i", str(video),
-        "-vf", f"fps={fps:.4f},scale={BASE_W}:{BASE_H}",
+        "-vf", vf,
         "-f", "rawvideo",
         "-pix_fmt", "bgr24",
         "pipe:1",
@@ -246,13 +262,14 @@ def _process_chunk_worker(
     idx = 0
     reported = 0
     REPORT_BATCH = 20
+    raw_buf = bytearray(frame_bytes)
+    raw_mv = memoryview(raw_buf)
+    frame = np.frombuffer(raw_buf, dtype=np.uint8).reshape((BASE_H, BASE_W, 3))
 
     try:
         while True:
-            buf = proc.stdout.read(frame_bytes)
-            if not buf or len(buf) < frame_bytes:
+            if not _read_frame_into(proc.stdout, raw_mv, frame_bytes):
                 break
-            frame = np.frombuffer(buf, dtype=np.uint8).reshape((BASE_H, BASE_W, 3)).copy()
             t_sec = round(start_sec + idx / fps, 3)
 
             hud_mode = classify_hud_mode(frame)
@@ -460,6 +477,7 @@ def run_parallel_10fps_extraction(
     workers: int,
     roster_champ_ids: list[str],
     dd_dir: Path,
+    need_scale: bool = True,
 ) -> tuple[
     list[dict[str, Any]],
     list[tuple[str, float, np.ndarray, dict[str, Any]]],
@@ -512,7 +530,8 @@ def run_parallel_10fps_extraction(
 
     if n_workers == 1:
         chunk_id, rows, caps, g_crops, t_crops, k_crops, b_crops, e_crops, tl_crops, f_crops, kf_obs = _run_single_worker_with_progress(
-            video, start_sec, end_sec, fps, hwaccel, roster_champ_ids, dd_dir, all_targets, total_frames_est
+            video, start_sec, end_sec, fps, hwaccel, roster_champ_ids, dd_dir, all_targets, total_frames_est,
+            need_scale=need_scale,
         )
         all_rows_by_chunk[chunk_id] = rows
         all_caps_raw.extend(caps)
@@ -545,7 +564,7 @@ def run_parallel_10fps_extraction(
             ]
             job_args.append((
                 cid, str(video), c_start, c_end, fps, hwaccel,
-                roster_champ_ids, str(dd_dir), prog_q, c_targets,
+                roster_champ_ids, str(dd_dir), prog_q, c_targets, need_scale,
             ))
 
         done_frames = 0
@@ -609,29 +628,40 @@ def run_parallel_10fps_extraction(
         r["sample_idx"] = idx
         t_to_idx[float(r["t_sec"])] = idx
 
-    # Stage-2 global team gold verification, top-HUD tower reconciliation & kill reconciliation + feed tracking
+    # Stage-2 global verification & reconciliation (all 7 passes write disjoint columns & are independent)
     chunk_start_indices = sorted({t_to_idx[t] for t in chunk_start_t_secs if t in t_to_idx})
     crop_cache = {t_to_idx[t]: b for t, b in all_gold_crops.items() if t in t_to_idx}
     tower_crop_cache = {t_to_idx[t]: b for t, b in all_tower_crops.items() if t in t_to_idx}
     kill_crop_cache = {t_to_idx[t]: b for t, b in all_kill_crops.items() if t in t_to_idx}
     baron_crop_cache = {t_to_idx[t]: b for t, b in all_baron_crops.items() if t in t_to_idx}
     elder_crop_cache = {t_to_idx[t]: b for t, b in all_elder_crops.items() if t in t_to_idx}
-    s2_reader = DigitReader()
-    print(f"  Running Stage-2 gold reconciliation ({len(crop_cache)} buffered strips)...", flush=True)
-    gold_qa = reconcile_and_verify_gold(merged_rows, video, chunk_start_indices, crop_cache)
-    print(f"  Running Stage-2 tower reconciliation ({len(tower_crop_cache)} buffered strips)...", flush=True)
-    towers_qa = reconcile_and_verify_towers(merged_rows, video, chunk_start_indices, tower_crop_cache)
-    print(f"  Running Stage-2 kills reconciliation ({len(kill_crop_cache)} buffered strips, {len(all_kill_feed_obs)} feed hits)...", flush=True)
-    kills_qa = reconcile_and_verify_kills(merged_rows, video, chunk_start_indices, kill_crop_cache)
-    print(f"  Running Stage-2 baron reconciliation ({len(baron_crop_cache)} buffered strips)...", flush=True)
-    baron_qa = reconcile_and_verify_baron(merged_rows, video, chunk_start_indices, baron_crop_cache)
-    print(f"  Running Stage-2 elder buff reconciliation ({len(elder_crop_cache)} buffered strips)...", flush=True)
-    elder_qa = reconcile_and_verify_elder(merged_rows, video, chunk_start_indices, elder_crop_cache, s2_reader)
-    print(f"  Running Stage-2 objectives timer reconciliation ({len(all_top_left_crops)} buffered strips)...", flush=True)
-    obj_timers_qa = reconcile_and_verify_objectives(merged_rows, all_top_left_crops, s2_reader)
-    print(f"  Running Stage-2 focus reconciliation ({len(all_focus_crops)} buffered strips)...", flush=True)
-    focus_qa = reconcile_and_verify_focus(merged_rows, all_focus_crops, s2_reader, dd_dir, roster_champ_ids)
-    kf_events = aggregate_kill_feed_events(all_kill_feed_obs, game_end_sec=end_sec)
+    t_s2 = time.time()
+    print(
+        f"  Running 7 Stage-2 reconciliation passes in parallel "
+        f"(gold={len(crop_cache)}, towers={len(tower_crop_cache)}, kills={len(kill_crop_cache)}, "
+        f"baron={len(baron_crop_cache)}, elder={len(elder_crop_cache)}, "
+        f"obj={len(all_top_left_crops)}, focus={len(all_focus_crops)} strips)...",
+        flush=True,
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as s2_pool:
+        fut_gold = s2_pool.submit(reconcile_and_verify_gold, merged_rows, video, chunk_start_indices, crop_cache)
+        fut_towers = s2_pool.submit(reconcile_and_verify_towers, merged_rows, video, chunk_start_indices, tower_crop_cache)
+        fut_kills = s2_pool.submit(reconcile_and_verify_kills, merged_rows, video, chunk_start_indices, kill_crop_cache)
+        fut_baron = s2_pool.submit(reconcile_and_verify_baron, merged_rows, video, chunk_start_indices, baron_crop_cache)
+        fut_elder = s2_pool.submit(reconcile_and_verify_elder, merged_rows, video, chunk_start_indices, elder_crop_cache, DigitReader())
+        fut_obj = s2_pool.submit(reconcile_and_verify_objectives, merged_rows, all_top_left_crops, DigitReader())
+        fut_focus = s2_pool.submit(reconcile_and_verify_focus, merged_rows, all_focus_crops, DigitReader(), dd_dir, roster_champ_ids)
+        fut_kf = s2_pool.submit(aggregate_kill_feed_events, all_kill_feed_obs, game_end_sec=end_sec)
+
+        gold_qa = fut_gold.result()
+        towers_qa = fut_towers.result()
+        kills_qa = fut_kills.result()
+        baron_qa = fut_baron.result()
+        elder_qa = fut_elder.result()
+        obj_timers_qa = fut_obj.result()
+        focus_qa = fut_focus.result()
+        kf_events = fut_kf.result()
+    print(f"  Stage-2 completed in {time.time() - t_s2:.2f}s", flush=True)
 
     # Deduplicate captured verification frames (keep 1 per label) and decode JPEG back to BGR
     seen_lbls: set[str] = set()
@@ -658,6 +688,7 @@ def _run_single_worker_with_progress(
     dd_dir: Path,
     capture_targets: list[tuple[str, str, str, float]],
     total_frames_est: int,
+    need_scale: bool = True,
 ) -> tuple[
     int,
     list[dict[str, Any]],
@@ -672,16 +703,18 @@ def _run_single_worker_with_progress(
     list[dict[str, Any]],
 ]:
     """Single-worker path with direct inline progress bar + ETA."""
+    cv2.setNumThreads(1)
     dur = max(0.2, end_sec - start_sec)
     frame_bytes = BASE_W * BASE_H * 3
     cmd = ["ffmpeg", "-v", "error"]
     if hwaccel and hwaccel != "none":
         cmd += ["-hwaccel", hwaccel]
+    vf = f"fps={fps:.4f},scale={BASE_W}:{BASE_H}" if need_scale else f"fps={fps:.4f}"
     cmd += [
         "-ss", f"{max(0.0, start_sec):.3f}",
         "-t", f"{dur:.3f}",
         "-i", str(video),
-        "-vf", f"fps={fps:.4f},scale={BASE_W}:{BASE_H}",
+        "-vf", vf,
         "-f", "rawvideo",
         "-pix_fmt", "bgr24",
         "pipe:1",
@@ -736,12 +769,13 @@ def _run_single_worker_with_progress(
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     idx = 0
+    raw_buf = bytearray(frame_bytes)
+    raw_mv = memoryview(raw_buf)
+    frame = np.frombuffer(raw_buf, dtype=np.uint8).reshape((BASE_H, BASE_W, 3))
     try:
         while True:
-            buf = proc.stdout.read(frame_bytes)
-            if not buf or len(buf) < frame_bytes:
+            if not _read_frame_into(proc.stdout, raw_mv, frame_bytes):
                 break
-            frame = np.frombuffer(buf, dtype=np.uint8).reshape((BASE_H, BASE_W, 3)).copy()
             t_sec = round(start_sec + idx / fps, 3)
             hud_mode = classify_hud_mode(frame)
             row: dict[str, Any] = {"t_sec": t_sec, "t_hms": fmt_hms(t_sec), "hud_mode": hud_mode}
@@ -1462,7 +1496,7 @@ def main() -> None:
     parser.add_argument("--window", type=str, default=None, help="Optional START:END seconds on trimmed timeline")
     parser.add_argument("--fps", type=float, default=10.0, help="Sampling rate in frames/sec (default: 10.0)")
     parser.add_argument("--hwaccel", type=str, default="auto", help="ffmpeg hwaccel (auto|d3d12va|cuda|d3d11va|none)")
-    parser.add_argument("--workers", type=int, default=4, help="Parallel chunk workers (default: 4)")
+    parser.add_argument("--workers", type=int, default=8, help="Parallel chunk workers (default: 8)")
     parser.add_argument("--ddragon", type=str, default=DEFAULT_DDRAGON_VERSION, help="Data Dragon version")
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory (defaults to video folder)")
     parser.add_argument("--tag", type=str, default="", help="Optional filename suffix")
@@ -1543,8 +1577,9 @@ def main() -> None:
             flush=True,
         )
 
+        need_scale = (int(probe["width"]) != BASE_W or int(probe["height"]) != BASE_H)
         hud_rows, captured, gold_qa, towers_qa, kills_qa, baron_qa, elder_qa, obj_timers_qa, focus_qa, kf_events = run_parallel_10fps_extraction(
-            video, ig_start, ig_end, args.fps, hwaccel, args.workers, roster_champ_ids, dd_dir
+            video, ig_start, ig_end, args.fps, hwaccel, args.workers, roster_champ_ids, dd_dir, need_scale=need_scale
         )
 
         df_10 = save_hud_parquet(hud_rows, hud_path)

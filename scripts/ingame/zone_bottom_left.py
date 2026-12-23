@@ -121,16 +121,21 @@ def match_summoner_icon_masked(
     gray_c = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     best_id: str | None = None
     best_s = -1.0
+    m_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
     for sid, tb, tg in zip(summ_ids, summ_bgrs, summ_grays):
         mh, mw = tb.shape[:2]
         if crop.shape[0] < mh or crop.shape[1] < mw:
             continue
-        m_bgr = np.ones((mh, mw, 3), dtype=np.uint8)
-        m_bgr[:min(9, mh // 2), max(0, mw - 10):, :] = 0
+        masks = m_cache.get((mh, mw))
+        if masks is None:
+            m_bgr = np.ones((mh, mw, 3), dtype=np.uint8)
+            m_bgr[:min(9, mh // 2), max(0, mw - 10):, :] = 0
+            masks = (m_bgr, m_bgr[:, :, 0].copy())
+            m_cache[(mh, mw)] = masks
+        m_bgr, m_gray = masks
         res_b = cv2.matchTemplate(crop, tb, cv2.TM_CCOEFF_NORMED, mask=m_bgr)
         sb = float(np.clip(np.where(np.isfinite(res_b), res_b, -1.0).max(), -1.0, 1.0)) if res_b.size else -1.0
         if sid == "SummonerSmite":
-            m_gray = m_bgr[:, :, 0]
             res_g = cv2.matchTemplate(gray_c, tg, cv2.TM_CCOEFF_NORMED, mask=m_gray)
             sg = float(np.clip(np.where(np.isfinite(res_g), res_g, -1.0).max(), -1.0, 1.0)) if res_g.size else -1.0
             s = max(sb, sg * 0.94)
@@ -324,6 +329,22 @@ class BottomLeftZoneExtractor:
                             ihsv = cv2.cvtColor(im30[8:25, 4:24], cv2.COLOR_BGR2HSV)
                             self.spell_ref_stats[(cid, sk)] = (float(ihsv[:, :, 2].mean()), float(ihsv[:, :, 1].mean()))
 
+        # Per-ROI pixel-similarity cache (zero-lag invalidation on real changes; skips redundant OCR/matchTemplate)
+        self._roi_img: dict[str, tuple[Any, np.ndarray]] = {}
+        self._roi_val: dict[str, Any] = {}
+
+    def _roi_lookup(self, key: str, crop: np.ndarray, mean_thresh: float = 0.6, tag: Any = None) -> tuple[bool, Any]:
+        """Return (hit, cached_val) if crop matches previous frame within mean_thresh and tag is identical."""
+        prev = self._roi_img.get(key)
+        if prev is not None and prev[0] == tag and prev[1].shape == crop.shape:
+            if crop.size == 0 or float(cv2.absdiff(crop, prev[1]).mean()) <= mean_thresh:
+                return True, self._roi_val.get(key)
+        return False, None
+
+    def _roi_store(self, key: str, crop: np.ndarray, val: Any, tag: Any = None) -> None:
+        self._roi_img[key] = (tag, crop.copy())
+        self._roi_val[key] = val
+
     @staticmethod
     def _crop(frame: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray:
         x0, y0, x1, y1 = box
@@ -446,7 +467,16 @@ class BottomLeftZoneExtractor:
                 "_focus_needs_stage2": False,
             }
 
-        cid, cconf, cmg = self._match_selected_champ(frame)
+        # Portrait (shift-tolerant crop around BOT_LEFT_ROIS['portrait'])
+        H, W = frame.shape[:2]
+        px0, py0, px1, py1 = BOT_LEFT_ROIS["portrait"]
+        p_win = frame[max(0, py0 - 1):min(H, py1 + 1), max(0, px0 - 1):min(W, px1 + 1)]
+        hit, cached_p = self._roi_lookup("portrait", p_win, mean_thresh=1.2)
+        if hit:
+            cid, cconf, cmg = cached_p
+        else:
+            cid, cconf, cmg = self._match_selected_champ(frame)
+            self._roi_store("portrait", p_win, (cid, cconf, cmg))
         if cid is None:
             return {
                 "focus_visible": True,
@@ -460,22 +490,35 @@ class BottomLeftZoneExtractor:
         needs_s2 = False
 
         # Level (1..20 for Worlds 2026 top-lane quest!)
-        lv_rd = self.reader.parse_focus_level(self._crop(frame, BOT_LEFT_ROIS["level"]))
-        lvl = lv_rd.val
-        if lvl is None or lv_rd.conf < 0.65:
+        lv_crop = self._crop(frame, BOT_LEFT_ROIS["level"])
+        hit, cached_lv = self._roi_lookup("level", lv_crop, mean_thresh=0.6)
+        if hit:
+            lvl, lv_s2 = cached_lv
+        else:
+            lv_rd = self.reader.parse_focus_level(lv_crop)
+            lvl = lv_rd.val
+            lv_s2 = (lvl is None or lv_rd.conf < 0.65)
+            self._roi_store("level", lv_crop, (lvl, lv_s2))
+        if lv_s2:
             needs_s2 = True
 
         # HP Bar
         hp_crop = self._crop(frame, BOT_LEFT_ROIS["hp_bar"])
-        hp_bar_pct, has_shield = measure_focus_hp_fill(hp_crop)
-        hp_rd = self.reader.parse_focus_fraction(hp_crop, lo_max=200, hi_max=12000, is_hp=True)
-        hp_cur, hp_max, hp_ok = _select_best_frac_candidate(
-            hp_rd.cur, hp_rd.mx, hp_rd.cur_cands, hp_rd.mx_cands,
-            hp_bar_pct, 200, 12000, allow_shield=has_shield,
-        )
-        if not hp_ok or hp_rd.conf < 0.65 or hp_rd.min_margin < 0.06:
+        hit, cached_hp = self._roi_lookup("hp_bar", hp_crop, mean_thresh=0.6)
+        if hit:
+            hp_cur, hp_max, hp_pct, hp_bar_pct, hp_s2 = cached_hp
+        else:
+            hp_bar_pct, has_shield = measure_focus_hp_fill(hp_crop)
+            hp_rd = self.reader.parse_focus_fraction(hp_crop, lo_max=200, hi_max=12000, is_hp=True)
+            hp_cur, hp_max, hp_ok = _select_best_frac_candidate(
+                hp_rd.cur, hp_rd.mx, hp_rd.cur_cands, hp_rd.mx_cands,
+                hp_bar_pct, 200, 12000, allow_shield=has_shield,
+            )
+            hp_s2 = (not hp_ok or hp_rd.conf < 0.65 or hp_rd.min_margin < 0.06)
+            hp_pct = round(float(hp_cur) / float(hp_max), 4) if (hp_cur is not None and hp_max) else hp_bar_pct
+            self._roi_store("hp_bar", hp_crop, (hp_cur, hp_max, hp_pct, hp_bar_pct, hp_s2))
+        if hp_s2:
             needs_s2 = True
-        hp_pct = round(float(hp_cur) / float(hp_max), 4) if (hp_cur is not None and hp_max) else hp_bar_pct
 
         # Resource Bar (Data Dragon partype: mana / energy / other)
         res_type = self.champ_partype.get(cid, "other")
@@ -485,32 +528,57 @@ class BottomLeftZoneExtractor:
         res_bar_pct: float | None = None
         if res_type in ("mana", "energy"):
             res_crop = self._crop(frame, BOT_LEFT_ROIS["resource_bar"])
-            res_bar_pct = measure_focus_resource_fill(res_crop, res_type)
-            lo_m, hi_m = (100, 300) if res_type == "energy" else (50, 8000)
-            res_rd = self.reader.parse_focus_fraction(res_crop, lo_max=lo_m, hi_max=hi_m, is_hp=False)
-            res_cur, res_max, res_ok = _select_best_frac_candidate(
-                res_rd.cur, res_rd.mx, res_rd.cur_cands, res_rd.mx_cands,
-                res_bar_pct, lo_m, hi_m, allow_shield=False,
-            )
-            if not res_ok or res_rd.conf < 0.65 or res_rd.min_margin < 0.06:
+            hit, cached_res = self._roi_lookup("resource_bar", res_crop, mean_thresh=0.6, tag=res_type)
+            if hit:
+                res_cur, res_max, res_pct, res_bar_pct, res_s2 = cached_res
+            else:
+                res_bar_pct = measure_focus_resource_fill(res_crop, res_type)
+                lo_m, hi_m = (100, 300) if res_type == "energy" else (50, 8000)
+                res_rd = self.reader.parse_focus_fraction(res_crop, lo_max=lo_m, hi_max=hi_m, is_hp=False)
+                res_cur, res_max, res_ok = _select_best_frac_candidate(
+                    res_rd.cur, res_rd.mx, res_rd.cur_cands, res_rd.mx_cands,
+                    res_bar_pct, lo_m, hi_m, allow_shield=False,
+                )
+                res_s2 = (not res_ok or res_rd.conf < 0.65 or res_rd.min_margin < 0.06)
+                res_pct = round(float(res_cur) / float(res_max), 4) if (res_cur is not None and res_max) else res_bar_pct
+                self._roi_store("resource_bar", res_crop, (res_cur, res_max, res_pct, res_bar_pct, res_s2), tag=res_type)
+            if res_s2:
                 needs_s2 = True
-            res_pct = round(float(res_cur) / float(res_max), 4) if (res_cur is not None and res_max) else res_bar_pct
 
         # XP Bar
         xp_pct = measure_focus_xp_fill(self._crop(frame, BOT_LEFT_ROIS["xp_bar"]))
 
         # 6 Stats (AD, AP, Armor, MR, AS, MS)
-        ad_rd = self.reader.parse_focus_stat_int(self._crop(frame, BOT_LEFT_ROIS["ad"]), lo=0, hi=1500)
-        ap_rd = self.reader.parse_focus_stat_int(self._crop(frame, BOT_LEFT_ROIS["ap"]), lo=0, hi=2000)
-        ar_rd = self.reader.parse_focus_stat_int(self._crop(frame, BOT_LEFT_ROIS["armor"]), lo=0, hi=1200)
-        mr_rd = self.reader.parse_focus_stat_int(self._crop(frame, BOT_LEFT_ROIS["mr"]), lo=0, hi=800)
-        as_val, as_cf, as_mg = self.reader.parse_focus_as(self._crop(frame, BOT_LEFT_ROIS["attack_speed"]))
-        ms_rd = self.reader.parse_focus_stat_int(self._crop(frame, BOT_LEFT_ROIS["move_speed"]), lo=0, hi=1500)
-
-        for srd in (ad_rd, ap_rd, ar_rd, mr_rd, ms_rd):
-            if srd.val is None or srd.conf < 0.65 or srd.min_margin < 0.08:
+        stat_vals: dict[str, Any] = {}
+        for skey, lo_v, hi_v in (
+            ("ad", 0, 1500),
+            ("ap", 0, 2000),
+            ("armor", 0, 1200),
+            ("mr", 0, 800),
+            ("move_speed", 0, 1500),
+        ):
+            scrop = self._crop(frame, BOT_LEFT_ROIS[skey])
+            hit, cached_s = self._roi_lookup(f"stat_{skey}", scrop, mean_thresh=0.6)
+            if hit:
+                sv, s_s2 = cached_s
+            else:
+                srd = self.reader.parse_focus_stat_int(scrop, lo=lo_v, hi=hi_v)
+                sv = srd.val
+                s_s2 = (sv is None or srd.conf < 0.65 or srd.min_margin < 0.08)
+                self._roi_store(f"stat_{skey}", scrop, (sv, s_s2))
+            stat_vals[skey] = sv
+            if s_s2:
                 needs_s2 = True
-        if as_val is None or as_cf < 0.65 or as_mg < 0.08:
+
+        as_crop = self._crop(frame, BOT_LEFT_ROIS["attack_speed"])
+        hit, cached_as = self._roi_lookup("stat_as", as_crop, mean_thresh=0.6)
+        if hit:
+            as_val, as_s2 = cached_as
+        else:
+            as_val, as_cf, as_mg = self.reader.parse_focus_as(as_crop)
+            as_s2 = (as_val is None or as_cf < 0.65 or as_mg < 0.08)
+            self._roi_store("stat_as", as_crop, (as_val, as_s2))
+        if as_s2:
             needs_s2 = True
 
         out: dict[str, Any] = {
@@ -527,12 +595,12 @@ class BottomLeftZoneExtractor:
             "selected_res_max": res_max,
             "selected_res_pct": res_pct,
             "selected_xp_pct": xp_pct,
-            "selected_ad": ad_rd.val,
-            "selected_ap": ap_rd.val,
-            "selected_armor": ar_rd.val,
-            "selected_mr": mr_rd.val,
+            "selected_ad": stat_vals["ad"],
+            "selected_ap": stat_vals["ap"],
+            "selected_armor": stat_vals["armor"],
+            "selected_mr": stat_vals["mr"],
             "selected_as": as_val,
-            "selected_ms": ms_rd.val,
+            "selected_ms": stat_vals["move_speed"],
             "_focus_stat_ncc": stat_ncc,
             "_focus_hp_bar_pct": hp_bar_pct,
             "_focus_res_bar_pct": res_bar_pct,
@@ -542,18 +610,32 @@ class BottomLeftZoneExtractor:
         # Spell ranks (Q, W, E, R), corner stacks/charges & cooldowns (Passive, Q, W, E, R)
         ranks: dict[str, int | None] = {}
         for sk in FOCUS_RANK_KEYS:
-            rk_rd = self.reader.parse_focus_rank(
-                self._crop(frame, BOT_LEFT_SPELL_RANKS[sk]),
-                max_rank=(3 if sk == "r" else 5),
-            )
-            ranks[sk] = rk_rd.val
-            out[f"selected_{sk}_rank"] = rk_rd.val
-            if rk_rd.val is None or rk_rd.conf < 0.65:
+            rcrop = self._crop(frame, BOT_LEFT_SPELL_RANKS[sk])
+            hit, cached_rk = self._roi_lookup(f"rank_{sk}", rcrop, mean_thresh=0.6)
+            if hit:
+                rk_val, rk_s2 = cached_rk
+            else:
+                rk_rd = self.reader.parse_focus_rank(rcrop, max_rank=(3 if sk == "r" else 5))
+                rk_val = rk_rd.val
+                rk_s2 = (rk_val is None or rk_rd.conf < 0.65)
+                self._roi_store(f"rank_{sk}", rcrop, (rk_val, rk_s2))
+            ranks[sk] = rk_val
+            out[f"selected_{sk}_rank"] = rk_val
+            if rk_s2:
                 needs_s2 = True
 
         for sk in ("passive", "q", "w", "e", "r"):
-            stacks = self._parse_spell_stacks(frame, sk)
-            on_cd, cd_sec, _ = self._parse_spell_cd(frame, cid, sk, rank=ranks.get(sk))
+            sx0, _, sx1, _ = BOT_LEFT_SPELLS[sk]
+            oh_y0, _ = BOT_LEFT_SPELL_STACK_OVERHANG_Y
+            sc_box = frame[oh_y0:958, sx0:sx1]
+            rk_tag = (cid, ranks.get(sk))
+            hit, cached_sp = self._roi_lookup(f"spell_{sk}", sc_box, mean_thresh=0.6, tag=rk_tag)
+            if hit:
+                stacks, on_cd, cd_sec = cached_sp
+            else:
+                stacks = self._parse_spell_stacks(frame, sk)
+                on_cd, cd_sec, _ = self._parse_spell_cd(frame, cid, sk, rank=ranks.get(sk))
+                self._roi_store(f"spell_{sk}", sc_box, (stacks, on_cd, cd_sec), tag=rk_tag)
             out[f"selected_{sk}_on_cd"] = on_cd
             out[f"selected_{sk}_cd_sec"] = cd_sec
             out[f"selected_{sk}_stacks"] = stacks
@@ -562,9 +644,21 @@ class BottomLeftZoneExtractor:
         for sk in FOCUS_SUMM_KEYS:
             x0, y0, x1, y1 = BOT_LEFT_SPELLS[sk]
             scrop = self._crop(frame, (max(0, x0 - 1), max(0, y0 - 1), min(frame.shape[1], x1 + 1), min(frame.shape[0], y1 + 1)))
-            sname, sconf = match_summoner_icon_masked(scrop, self.summ_ids, self.summ_bgrs, self.summ_grays, size=28)
-            stacks = self._parse_spell_stacks(frame, sk)
-            on_cd, cd_sec, _ = self._parse_spell_cd(frame, None, sk, rank=None)
+            hit, cached_sm = self._roi_lookup(f"summ_id_{sk}", scrop, mean_thresh=1.2)
+            if hit:
+                sname, sconf = cached_sm
+            else:
+                sname, sconf = match_summoner_icon_masked(scrop, self.summ_ids, self.summ_bgrs, self.summ_grays, size=28)
+                self._roi_store(f"summ_id_{sk}", scrop, (sname, sconf))
+            oh_y0, _ = BOT_LEFT_SPELL_STACK_OVERHANG_Y
+            sc_box = frame[oh_y0:958, x0:x1]
+            hit_c, cached_sc = self._roi_lookup(f"summ_cd_{sk}", sc_box, mean_thresh=0.6)
+            if hit_c:
+                stacks, on_cd, cd_sec = cached_sc
+            else:
+                stacks = self._parse_spell_stacks(frame, sk)
+                on_cd, cd_sec, _ = self._parse_spell_cd(frame, None, sk, rank=None)
+                self._roi_store(f"summ_cd_{sk}", sc_box, (stacks, on_cd, cd_sec))
             out[f"selected_{sk}_id"] = sname
             out[f"selected_{sk}_on_cd"] = on_cd
             out[f"selected_{sk}_cd_sec"] = cd_sec
