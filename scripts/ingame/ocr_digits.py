@@ -36,11 +36,12 @@ def extract_fg_mask(bgr: np.ndarray, mode: str = "bright", thresh: int = 135) ->
         mask = (hsv[:, :, 2] >= thresh) & (hsv[:, :, 1] <= 115)
         return mask.astype(np.uint8) * 255
     if mode == "plate":
-        # Turret plate digits are bright white/light-gray pixels on dark-blue or dark-red shield interior.
-        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-        v = hsv[:, :, 2]
-        s = hsv[:, :, 1]
-        mask = (v >= 145) & (s <= 95)
+        # Turret plate digits are bright team-colored pixels (cyan on blue, coral-red on red) on a dark shield interior.
+        is_blue = float(bgr[:, :, 0].mean()) >= float(bgr[:, :, 2].mean())
+        ch = (0.6 * bgr[:, :, 0].astype(np.float32) + 0.4 * bgr[:, :, 1].astype(np.float32)) if is_blue else bgr[:, :, 2].astype(np.float32)
+        thr = max(95.0, float(np.percentile(ch, 65)) + 18.0)
+        hsv_v = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)[:, :, 2]
+        mask = (ch >= thr) & (hsv_v >= 100)
         return mask.astype(np.uint8) * 255
     # Default "bright": works for white, gold/tan CS numbers, yellow AP, blue/red pill text.
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)

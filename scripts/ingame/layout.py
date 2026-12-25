@@ -320,28 +320,119 @@ MINIMAP_ENLARGED_RECT = (1395, 558, 1906, 1069)  # enlarged caster minimap (511 
 # Verified directly against Worlds 2026 minimap grid (z4_minimap_std.png: 1644..1914, 804..1074).
 TOWER_COORDS: dict[str, tuple[str, str, int, float, float]] = {
     # id: (side, lane, tier, nx, ny)  tier: 1=outer, 2=inner, 3=inhib, 4=nexus
-    "blue_top_t1": ("blue", "top", 1, 0.052, 0.285),
-    "blue_top_t2": ("blue", "top", 2, 0.085, 0.548),
-    "blue_top_t3": ("blue", "top", 3, 0.063, 0.715),
-    "blue_mid_t1": ("blue", "mid", 1, 0.389, 0.567),
-    "blue_mid_t2": ("blue", "mid", 2, 0.333, 0.674),
-    "blue_mid_t3": ("blue", "mid", 3, 0.237, 0.752),
-    "blue_bot_t1": ("blue", "bot", 1, 0.719, 0.937),
-    "blue_bot_t2": ("blue", "bot", 2, 0.467, 0.915),
-    "blue_bot_t3": ("blue", "bot", 3, 0.281, 0.926),
+    # T1/T2/T3 centers aligned identically to shield border (rim=r2, trench=r3, pure digit=r4..r9, c3..c9 in 13x13 crop).
+    "blue_top_t1": ("blue", "top", 1, 0.0481, 0.2815),
+    "blue_top_t2": ("blue", "top", 2, 0.0852, 0.5444),
+    "blue_top_t3": ("blue", "top", 3, 0.0593, 0.7148),
+    "blue_mid_t1": ("blue", "mid", 1, 0.3889, 0.5667),
+    "blue_mid_t2": ("blue", "mid", 2, 0.3333, 0.6778),
+    "blue_mid_t3": ("blue", "mid", 3, 0.2333, 0.7556),
+    "blue_bot_t1": ("blue", "bot", 1, 0.7148, 0.9407),
+    "blue_bot_t2": ("blue", "bot", 2, 0.4630, 0.9111),
+    "blue_bot_t3": ("blue", "bot", 3, 0.2778, 0.9259),
     "blue_nexus_top": ("blue", "nexus", 4, 0.104, 0.859),
     "blue_nexus_bot": ("blue", "nexus", 4, 0.133, 0.885),
-    "red_top_t1": ("red", "top", 1, 0.281, 0.044),
-    "red_top_t2": ("red", "top", 2, 0.537, 0.067),
-    "red_top_t3": ("red", "top", 3, 0.719, 0.056),
-    "red_mid_t1": ("red", "mid", 1, 0.607, 0.415),
-    "red_mid_t2": ("red", "mid", 2, 0.663, 0.304),
-    "red_mid_t3": ("red", "mid", 3, 0.759, 0.226),
-    "red_bot_t1": ("red", "bot", 1, 0.952, 0.704),
-    "red_bot_t2": ("red", "bot", 2, 0.915, 0.437),
-    "red_bot_t3": ("red", "bot", 3, 0.937, 0.267),
+    "red_top_t1": ("red", "top", 1, 0.2815, 0.0333),
+    "red_top_t2": ("red", "top", 2, 0.5333, 0.0667),
+    "red_top_t3": ("red", "top", 3, 0.7148, 0.0519),
+    "red_mid_t1": ("red", "mid", 1, 0.6074, 0.4111),
+    "red_mid_t2": ("red", "mid", 2, 0.6630, 0.3000),
+    "red_mid_t3": ("red", "mid", 3, 0.7593, 0.2222),
+    "red_bot_t1": ("red", "bot", 1, 0.9519, 0.6926),
+    "red_bot_t2": ("red", "bot", 2, 0.9148, 0.4296),
+    "red_bot_t3": ("red", "bot", 3, 0.9333, 0.2667),
     "red_nexus_top": ("red", "nexus", 4, 0.867, 0.104),
     "red_nexus_bot": ("red", "nexus", 4, 0.896, 0.133),
+}
+
+# 6 Summoner's Rift inhibitors (normalized x, y within playable minimap rect; y=0 top, y=1 bottom)
+# Verified directly against Worlds 2026 minimap grid (t=650s alive vs t=2835s destroyed).
+INHIBITOR_COORDS: dict[str, tuple[str, str, float, float]] = {
+    # id: (side, lane, nx, ny)
+    "blue_top_inhib": ("blue", "top", 0.063, 0.763),
+    "blue_mid_inhib": ("blue", "mid", 0.207, 0.781),
+    "blue_bot_inhib": ("blue", "bot", 0.226, 0.919),
+    "red_top_inhib": ("red", "top", 0.770, 0.063),
+    "red_mid_inhib": ("red", "mid", 0.793, 0.200),
+    "red_bot_inhib": ("red", "bot", 0.937, 0.219),
+}
+
+# Team fountains (normalized x, y within playable minimap rect)
+FOUNTAIN_COORDS: dict[str, tuple[float, float]] = {
+    "blue": (0.030, 0.970),
+    "red": (0.970, 0.030),
+}
+
+# Fixed Hextech Rift portal pad coordinates (excluded from ward detection to prevent static false positives)
+HEXGATE_COORDS: tuple[tuple[float, float], ...] = (
+    (0.315, 0.511),
+    (0.685, 0.489),
+    (0.130, 0.870),
+    (0.870, 0.130),
+    (0.265, 0.720),
+    (0.735, 0.280),
+    (0.480, 0.690),
+    (0.520, 0.310),
+)
+
+# Per-side lane turret prerequisite order (outermost -> innermost -> nexus)
+LANE_PREREQ_ORDER: dict[str, dict[str, list[str]]] = {
+    "blue": {
+        "top": ["blue_top_t1", "blue_top_t2", "blue_top_t3"],
+        "mid": ["blue_mid_t1", "blue_mid_t2", "blue_mid_t3"],
+        "bot": ["blue_bot_t1", "blue_bot_t2", "blue_bot_t3"],
+        "nexus": ["blue_nexus_top", "blue_nexus_bot"],
+    },
+    "red": {
+        "top": ["red_top_t1", "red_top_t2", "red_top_t3"],
+        "mid": ["red_mid_t1", "red_mid_t2", "red_mid_t3"],
+        "bot": ["red_bot_t1", "red_bot_t2", "red_bot_t3"],
+        "nexus": ["red_nexus_top", "red_nexus_bot"],
+    },
+}
+
+# Global & semi-global mobility champion whitelist (max SR-unit jump distance on ult/ability)
+GLOBAL_MOBILITY_CHAMPS: dict[str, float] = {
+    # True globals
+    "TwistedFate": 15000.0,
+    "Shen": 15000.0,
+    "Pantheon": 15000.0,
+    "Galio": 15000.0,
+    "Nocturne": 15000.0,
+    "Ryze": 15000.0,
+    "Taliyah": 15000.0,
+    "Briar": 15000.0,
+    "Sion": 15000.0,
+    "TahmKench": 15000.0,
+    "RekSai": 15000.0,
+    "Akshan": 15000.0,
+    "Yuumi": 15000.0,
+    "Kled": 15000.0,
+    "Quinn": 15000.0,
+    "Nunu": 15000.0,
+    # Semi-globals / long-range dashes / swaps / teleports
+    "Kaisa": 4500.0,
+    "AurelionSol": 4500.0,
+    "Vex": 4500.0,
+    "Leblanc": 3500.0,
+    "Zed": 3500.0,
+    "Ekko": 4500.0,
+    "Lissandra": 3500.0,
+    "Hecarim": 4500.0,
+    "Kayn": 3800.0,
+    "Viego": 3500.0,
+    "Ambessa": 3500.0,
+    "Aurora": 3500.0,
+    "Locke": 3800.0,
+    "Corki": 3200.0,
+    "Ziggs": 3500.0,
+    "Kassadin": 3500.0,
+    "Zoe": 3200.0,
+    "Yone": 3500.0,
+    "LeeSin": 3200.0,
+    "JarvanIV": 3200.0,
+    "Bard": 4000.0,
+    "Zac": 3800.0,
 }
 
 # 12 Jungle camps + 2 scuttles + 2 epic pits (normalized x, y within playable minimap rect)
@@ -369,6 +460,41 @@ LANE_POLYLINES: dict[str, list[tuple[float, float]]] = {
     "top": [(0.06, 0.78), (0.06, 0.14), (0.14, 0.06), (0.78, 0.06)],
     "mid": [(0.19, 0.81), (0.50, 0.50), (0.81, 0.19)],
     "bot": [(0.22, 0.94), (0.86, 0.94), (0.94, 0.86), (0.94, 0.22)],
+}
+
+
+def _project_polyline_norm(nx: float, ny: float, pts: list[tuple[float, float]]) -> float:
+    import math as _math
+    seg_lens = [_math.hypot(x1 - x0, y1 - y0) for (x0, y0), (x1, y1) in zip(pts[:-1], pts[1:])]
+    total = sum(seg_lens) + 1e-6
+    best_d, best_p, cum = 1e9, 0.0, 0.0
+    for (x0, y0), (x1, y1), sl in zip(pts[:-1], pts[1:], seg_lens):
+        dx, dy = x1 - x0, y1 - y0
+        t = max(0.0, min(1.0, ((nx - x0) * dx + (ny - y0) * dy) / (sl * sl + 1e-9)))
+        d = _math.hypot(nx - (x0 + t * dx), ny - (y0 + t * dy))
+        if d < best_d:
+            best_d = d
+            best_p = (cum + t * sl) / total
+        cum += sl
+    return round(best_p, 4)
+
+
+# Normalized [0..1] progress along each lane polyline for T1/T2/T3 towers and inhibitors (for wave column UI)
+TOWER_LANE_PROGRESS: dict[str, list[dict[str, Any]]] = {
+    lane: sorted(
+        [
+            {"id": tid, "side": side, "kind": f"t{tier}", "p": _project_polyline_norm(nx, ny, LANE_POLYLINES[lane])}
+            for tid, (side, tlane, tier, nx, ny) in TOWER_COORDS.items()
+            if tlane == lane and tier in (1, 2, 3)
+        ]
+        + [
+            {"id": iid, "side": side, "kind": "inhib", "p": _project_polyline_norm(nx, ny, LANE_POLYLINES[lane])}
+            for iid, (side, ilane, nx, ny) in INHIBITOR_COORDS.items()
+            if ilane == lane
+        ],
+        key=lambda d: d["p"],
+    )
+    for lane in ("top", "mid", "bot")
 }
 
 
@@ -529,23 +655,29 @@ def classify_bottom_mode(bot_crop: np.ndarray) -> str:
 
 def detect_minimap_rect(frame: np.ndarray) -> tuple[str, tuple[int, int, int, int]]:
     """Detect whether bottom-right minimap is standard (270x270) or caster-enlarged (511x511)."""
-    # In enlarged mode, the top border of the enlarged minimap sits right around y=550..565, x=1390..1915,
-    # and the right facecam (x=1465..1625, y=820..1050) is replaced by minimap terrain!
-    # Check if the sharp bright red top-right border exists around y=554..562, x=1750..1910!
+    # In enlarged mode, require BOTH the top-right red border around y=552..564, x=1740..1912
+    # AND the bottom-left blue border around x=1388..1540, y=940..1078 so stray red VFX cannot false-trigger!
     enl_top = frame[552:564, 1740:1912]
     hsv_top = cv2.cvtColor(enl_top, cv2.COLOR_BGR2HSV)
-    red_top = (((hsv_top[:, :, 0] <= 10) | (hsv_top[:, :, 0] >= 170)) & (hsv_top[:, :, 1] > 140) & (hsv_top[:, :, 2] > 110)).mean()
-    if float(red_top) > 0.18:
-        return "enlarged", MINIMAP_ENLARGED_RECT
+    red_top = float((((hsv_top[:, :, 0] <= 10) | (hsv_top[:, :, 0] >= 170)) & (hsv_top[:, :, 1] > 140) & (hsv_top[:, :, 2] > 110)).mean())
+    if red_top > 0.18:
+        enl_bl_v = frame[940:1070, 1388:1399]
+        enl_bl_h = frame[1066:1078, 1392:1540]
+        hsv_blv = cv2.cvtColor(enl_bl_v, cv2.COLOR_BGR2HSV)
+        hsv_blh = cv2.cvtColor(enl_bl_h, cv2.COLOR_BGR2HSV)
+        blue_v = float(((hsv_blv[:, :, 0] >= 88) & (hsv_blv[:, :, 0] <= 128) & (hsv_blv[:, :, 1] > 110) & (hsv_blv[:, :, 2] > 80)).mean())
+        blue_h = float(((hsv_blh[:, :, 0] >= 88) & (hsv_blh[:, :, 0] <= 128) & (hsv_blh[:, :, 1] > 110) & (hsv_blh[:, :, 2] > 80)).mean())
+        if max(blue_v, blue_h) > 0.16:
+            return "enlarged", MINIMAP_ENLARGED_RECT
 
-    # Check standard minimap top red border around y=794..804, x=1790..1916
+    # Check standard minimap top red border around y=794..805, x=1790..1916
     std_top = frame[794:805, 1790:1916]
     hsv_std = cv2.cvtColor(std_top, cv2.COLOR_BGR2HSV)
-    red_std = (((hsv_std[:, :, 0] <= 10) | (hsv_std[:, :, 0] >= 170)) & (hsv_std[:, :, 1] > 140) & (hsv_std[:, :, 2] > 110)).mean()
-    if float(red_std) > 0.15:
+    red_std = float((((hsv_std[:, :, 0] <= 10) | (hsv_std[:, :, 0] >= 170)) & (hsv_std[:, :, 1] > 140) & (hsv_std[:, :, 2] > 110)).mean())
+    if red_std > 0.15:
         return "standard", MINIMAP_STD_RECT
 
-    # Fallback: check if replay minimap is present (replay minimap has black frame at standard rect)
+    # Fallback: check if standard minimap area has live map texture (not flat black / cutscene fade)
     mm_check = frame[804:1074, 1644:1914]
     if float(mm_check.std()) > 25.0:
         return "standard", MINIMAP_STD_RECT

@@ -44,6 +44,7 @@ from ingame.layout import (  # noqa: E402
     ELDER_ICON_TEMPLATE_ROIS,
     ELDER_STACKED_ICON_ROIS,
     HUD_MODE_STANDARD,
+    INHIBITOR_COORDS,
     MINIMAP_STD_RECT,
     RED_DRAGON_SLOTS,
     TOP_GOLD_ANCHOR_ROIS,
@@ -1044,6 +1045,359 @@ def build_minimap_terrain_reference(frames: list[np.ndarray], out_dir: Path) -> 
         print(f"  Saved minimap terrain median from {len(std_maps)} frames.", flush=True)
 
 
+def _extract_centered_ward_patch(
+    mm: np.ndarray,
+    cx_hint: int,
+    cy_hint: int,
+    side: str,
+    ph: int,
+    pw: int,
+    teal: bool = False,
+    radius: int = 8,
+) -> tuple[np.ndarray, int, int] | None:
+    """Refine (cx, cy) around a hint to the centroid of the dominant ward-colored blob and extract (ph, pw)."""
+    h_img, w_img = mm.shape[:2]
+    x0, y0 = max(0, cx_hint - radius), max(0, cy_hint - radius)
+    x1, y1 = min(w_img, cx_hint + radius + 1), min(h_img, cy_hint + radius + 1)
+    hsv = cv2.cvtColor(mm[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+    hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    if teal:
+        mask = (hh >= 65) & (hh <= 98) & (ss >= 55) & (vv >= 65)
+    elif side == "blue":
+        mask = (hh >= 95) & (hh <= 130) & (ss >= 65) & (vv >= 65)
+    else:
+        mask = ((hh <= 14) | (hh >= 164)) & (ss >= 75) & (vv >= 60)
+    num, _, stats, cents = cv2.connectedComponentsWithStats(mask.astype(np.uint8) * 255, connectivity=8)
+    best_c = None
+    best_score = -1.0
+    for i in range(1, num):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area < 8 or area > 140:
+            continue
+        cx_l, cy_l = float(cents[i][0]) + x0, float(cents[i][1]) + y0
+        d = float(np.hypot(cx_l - cx_hint, cy_l - cy_hint))
+        sc = area - 4.0 * d
+        if sc > best_score:
+            best_score = sc
+            best_c = (int(round(cx_l)), int(round(cy_l)))
+    cx, cy = best_c if best_c is not None else (cx_hint, cy_hint)
+    hx, hy = pw // 2, ph // 2
+    if cx - hx < 0 or cy - hy < 0 or cx - hx + pw > w_img or cy - hy + ph > h_img:
+        return None
+    return mm[cy - hy:cy - hy + ph, cx - hx:cx - hx + pw].copy(), cx, cy
+
+
+def _hue_shift_blue_to_red(bgr: np.ndarray) -> np.ndarray:
+    """Shift a blue/cyan ward template cleanly into crimson/red for symmetric Red Farsight matching."""
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.int16)
+    h, s = hsv[:, :, 0], hsv[:, :, 1]
+    blue_m = (h >= 85) & (h <= 135) & (s >= 60)
+    hsv[:, :, 0] = np.where(blue_m, 178, h)
+    hsv[:, :, 0] = np.clip(hsv[:, :, 0], 0, 179)
+    return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+
+
+def _hue_shift_red_to_blue(bgr: np.ndarray) -> np.ndarray:
+    """Shift a red ward template cleanly into royal blue when needed."""
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.int16)
+    h, s = hsv[:, :, 0], hsv[:, :, 1]
+    red_m = ((h <= 18) | (h >= 160)) & (s >= 60)
+    hsv[:, :, 0] = np.where(red_m, 110, h)
+    return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+
+
+def build_minimap_anchors(video: Path, seg_data: dict[str, Any], out_dir: Path) -> dict[str, np.ndarray]:
+    """Build dark-fog baseline + tower/plate/inhibitor/ward minimap templates at 270x270 scale."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    x0, y0, x1, y1 = MINIMAP_STD_RECT
+    game_ranges = map_segments_to_trimmed_timeline(seg_data)
+
+    # 1. Sample ~120 live minimap frames across Games 1-4 for dark-fog baseline & tower/inhib templates
+    ts_all: list[float] = []
+    for g in game_ranges:
+        gs, ge = float(g["in_game_start_sec"]) + 45.0, float(g["game_end_sec"]) - 15.0
+        if ge > gs:
+            ts_all.extend(float(t) for t in np.linspace(gs, ge, 30))
+
+    def _grab_mm(t_sec: float) -> tuple[float, np.ndarray] | None:
+        fr = extract_frame_bgr(video, t_sec)
+        if fr is None or classify_hud_mode(fr) not in ("standard", "teamfight"):
+            return None
+        return (t_sec, fr[y0:y1, x0:x1].copy())
+
+    print(f"Sampling {len(ts_all)} minimap frames across Games 1-{len(game_ranges)} for dark-fog baseline...", flush=True)
+    mm_samples: list[tuple[float, np.ndarray]] = []
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for res in ex.map(_grab_mm, ts_all):
+            if res is not None:
+                mm_samples.append(res)
+    print(f"  Kept {len(mm_samples)} live minimap frames", flush=True)
+
+    stack = np.stack([m for _, m in mm_samples], axis=0)
+    fog_dark_bgr = np.percentile(stack, 12, axis=0).astype(np.uint8)
+    fog_dark_v = cv2.cvtColor(fog_dark_bgr, cv2.COLOR_BGR2HSV)[:, :, 2].astype(np.uint8)
+    cv2.imwrite(str(out_dir / "minimap_fog_dark.png"), fog_dark_bgr)
+    print(f"  Saved minimap_fog_dark.png (mean V={float(fog_dark_v.mean()):.1f})", flush=True)
+
+    anchors: dict[str, np.ndarray] = {"fog_dark_v": fog_dark_v}
+
+    # 2. Tower & Nexus tower templates (15x15) from early clean frames of each game
+    early_mms: list[np.ndarray] = []
+    for g in game_ranges:
+        gs = float(g["in_game_start_sec"])
+        for dt in (70.0, 120.0, 180.0):
+            r = _grab_mm(gs + dt)
+            if r is not None:
+                early_mms.append(r[1])
+
+    def _median_patch_list(patches: list[np.ndarray]) -> np.ndarray | None:
+        if not patches:
+            return None
+        arr = np.stack(patches, axis=0)
+        return np.median(arr, axis=0).astype(np.uint8)
+
+    for side in ("blue", "red"):
+        lane_patches: list[np.ndarray] = []
+        nex_patches: list[np.ndarray] = []
+        for m in early_mms:
+            hsv = cv2.cvtColor(m, cv2.COLOR_BGR2HSV)
+            for tid, (tside, _lane, tier, nx, ny) in TOWER_COORDS.items():
+                if tside != side:
+                    continue
+                cx, cy = int(round(nx * 270)), int(round(ny * 270))
+                if cx - 7 < 0 or cy - 7 < 0 or cx + 8 > 270 or cy + 8 > 270:
+                    continue
+                sub = hsv[cy - 7:cy + 8, cx - 7:cx + 8]
+                # Reject frames where a bright white camera box or saturated champ icon covers tower
+                hh, ss, vv = sub[:, :, 0], sub[:, :, 1], sub[:, :, 2]
+                white_f = float(((ss < 30) & (vv > 225)).mean())
+                if white_f > 0.08:
+                    continue
+                if side == "blue":
+                    col_f = float(((hh >= 85) & (hh <= 125) & (ss >= 65) & (vv >= 70)).mean())
+                else:
+                    col_f = float((((hh <= 12) | (hh >= 165)) & (ss >= 75) & (vv >= 65)).mean())
+                if col_f < 0.25 or col_f > 0.85:
+                    continue
+                p = m[cy - 7:cy + 8, cx - 7:cx + 8].copy()
+                if tier in (1, 2, 3):
+                    lane_patches.append(p)
+                else:
+                    nex_patches.append(p)
+        tp = _median_patch_list(lane_patches)
+        if tp is not None:
+            anchors[f"tower_{side}_alive"] = tp
+        np_t = _median_patch_list(nex_patches)
+        if np_t is not None:
+            anchors[f"tower_nexus_{side}"] = np_t
+        print(f"  [anchor:tower_{side}] lane={len(lane_patches)} nexus={len(nex_patches)}", flush=True)
+
+    # 3. Clean multi-prototype 7x7 digit-only plate templates + aligned 11x11 visual anchors (plate_{blue,red}_{1..5})
+    # Covers BOTH compact 5px (pre-11:32) and taller 6px (post-11:32) observer rendering styles.
+    # No noisy DigitReader auto-supplement and no hue-shift overrides for blue_2 / red_5!
+    def _plate_team_channel(bgr: np.ndarray, side: str) -> np.ndarray:
+        if side == "blue":
+            return np.clip(0.6 * bgr[:, :, 0].astype(np.float32) + 0.4 * bgr[:, :, 1].astype(np.float32), 0.0, 255.0).astype(np.uint8)
+        return bgr[:, :, 2].copy()
+
+    plate_bins: dict[tuple[str, int], list[np.ndarray]] = defaultdict(list)
+    proto_bins: dict[tuple[str, int], list[np.ndarray]] = defaultdict(list)
+    g1_known_plates = [
+        # Blue 5 (compact + tall)
+        (650.0, "blue", "blue_top_t1", 5),
+        (650.0, "blue", "blue_mid_t1", 5),
+        (1400.0, "blue", "blue_mid_t2", 5),
+        (1400.0, "blue", "blue_top_t2", 5),
+        # Blue 4 (compact + tall)
+        (1000.0, "blue", "blue_bot_t1", 4),
+        (1210.0, "blue", "blue_mid_t1", 4),
+        (1223.35, "blue", "blue_bot_t1", 4),
+        (1350.0, "blue", "blue_top_t1", 4),
+        (1400.0, "blue", "blue_top_t1", 4),
+        # Blue 3 (tall)
+        (1300.0, "blue", "blue_bot_t1", 3),
+        (2400.0, "blue", "blue_mid_t2", 3),
+        (2835.0, "blue", "blue_mid_t2", 3),
+        # Blue 2 (real blue 2s)
+        (1500.0, "blue", "blue_bot_t1", 2),
+        (1550.0, "blue", "blue_bot_t1", 2),
+        (1420.0, "blue", "blue_mid_t1", 2),
+        (1550.0, "blue", "blue_mid_t1", 2),
+        # Blue 1
+        (1600.0, "blue", "blue_top_t1", 1),
+        (1650.0, "blue", "blue_bot_t1", 1),
+        (1900.0, "blue", "blue_mid_t1", 1),
+        # Red 5 (compact + tall)
+        (650.0, "red", "red_mid_t1", 5),
+        (1000.0, "red", "red_mid_t1", 5),
+        (1223.35, "red", "red_mid_t1", 5),
+        (1300.0, "red", "red_mid_t1", 5),
+        # Red 4 (compact + tall)
+        (1000.0, "red", "red_top_t1", 4),
+        (1150.0, "red", "red_top_t1", 4),
+        (1223.35, "red", "red_top_t1", 4),
+        (1300.0, "red", "red_bot_t1", 4),
+        (1400.0, "red", "red_mid_t1", 4),
+        # Red 3
+        (1400.0, "red", "red_bot_t1", 3),
+        (1500.0, "red", "red_bot_t1", 3),
+        # Red 2
+        (1400.0, "red", "red_top_t1", 2),
+        (1800.0, "red", "red_top_t1", 2),
+        (2200.0, "red", "red_top_t1", 2),
+        # Red 1
+        (1600.0, "red", "red_bot_t1", 1),
+        (2400.0, "red", "red_top_t1", 1),
+        (2420.0, "red", "red_top_t1", 1),
+    ]
+    for ts, side, tid, pv in g1_known_plates:
+        r = _grab_mm(ts)
+        if r is None:
+            continue
+        m = r[1]
+        _, _, _, nx, ny = TOWER_COORDS[tid]
+        cx, cy = int(round(nx * 270)), int(round(ny * 270))
+        if cx - 6 < 0 or cy - 6 < 0 or cx + 7 > 270 or cy + 7 > 270:
+            continue
+        p13 = m[cy - 6:cy + 7, cx - 6:cx + 7].copy()
+        p11 = m[cy - 5:cy + 6, cx - 5:cx + 6].copy()
+        ch13 = _plate_team_channel(p13, side)
+        # With TOWER_COORDS aligned identically to shield borders (rim=r2, trench=r3),
+        # the pure digit ALWAYS occupies rows 4..10, cols 3..10 (6x7, zero rim pixels!).
+        proto67 = ch13[4:10, 3:10].copy()
+        proto_bins[(side, pv)].append(proto67)
+        plate_bins[(side, pv)].append(p11)
+    for side in ("blue", "red"):
+        got = []
+        for pv in range(1, 6):
+            ps = plate_bins[(side, pv)]
+            prs = proto_bins[(side, pv)]
+            if ps:
+                anchors[f"plate_{side}_{pv}"] = np.median(np.stack(ps, axis=0), axis=0).astype(np.uint8)
+                got.append(f"{pv}:{len(ps)}")
+            if prs:
+                anchors[f"plate_protos_{side}_{pv}"] = np.stack(prs, axis=0).astype(np.uint8)
+        print(f"  [anchor:plate_{side}] {', '.join(got)}", flush=True)
+
+    # 4. Inhibitor templates (15x15): blue alive, red alive, dead clock-gauge
+    for side in ("blue", "red"):
+        inh_ps: list[np.ndarray] = []
+        for m in early_mms:
+            for iid, (iside, _lane, nx, ny) in INHIBITOR_COORDS.items():
+                if iside != side:
+                    continue
+                cx, cy = int(round(nx * 270)), int(round(ny * 270))
+                inh_ps.append(m[cy - 7:cy + 8, cx - 7:cx + 8].copy())
+        if inh_ps:
+            anchors[f"inhib_{side}_alive"] = np.median(np.stack(inh_ps, axis=0), axis=0).astype(np.uint8)
+            print(f"  [anchor:inhib_{side}_alive] n={len(inh_ps)}", flush=True)
+
+    dead_inhib_specs = [
+        (2835.0, "red_top_inhib"),
+        (2842.0, "red_top_inhib"),
+        (6590.0, "blue_bot_inhib"),
+        (11335.0, "red_mid_inhib"),
+    ]
+    dead_ps: list[np.ndarray] = []
+    for ts, iid in dead_inhib_specs:
+        r = _grab_mm(ts)
+        if r is None:
+            continue
+        _, _, nx, ny = INHIBITOR_COORDS[iid]
+        cx, cy = int(round(nx * 270)), int(round(ny * 270))
+        dead_ps.append(r[1][cy - 7:cy + 8, cx - 7:cx + 8].copy())
+    if dead_ps:
+        anchors["inhib_dead"] = np.median(np.stack(dead_ps, axis=0), axis=0).astype(np.uint8)
+        print(f"  [anchor:inhib_dead] n={len(dead_ps)}", flush=True)
+
+    # 5. Ward templates from exact visually verified G1 positions (aligned via NCC to primary sample!)
+    # Coordinates come straight from ward_icons_8x.png & minimap_grid_wards.png (270x270).
+    ward_specs: dict[str, tuple[str, int, int, bool, list[tuple[float, int, int]]]] = {
+        "ward_blue_stealth": ("blue", 13, 13, False, [(2400.0, 121, 181), (1900.0, 111, 108), (1900.0, 181, 156)]),
+        "ward_blue_stealth_teal": ("blue", 13, 13, True, [(1900.0, 87, 111)]),
+        "ward_red_stealth": ("red", 13, 13, False, [(2400.0, 138, 171), (1900.0, 146, 160), (1900.0, 183, 186)]),
+        "ward_blue_control": ("blue", 11, 13, False, [(2400.0, 49, 174), (2835.0, 218, 90), (2835.0, 126, 56)]),
+        "ward_blue_farsight": ("blue", 11, 11, False, [(2200.0, 205, 141)]),
+    }
+    cached_mm: dict[float, np.ndarray] = {}
+    for wname, (side, ph, pw, is_teal, pts) in ward_specs.items():
+        # Primary sample is extracted directly at verified center (with exact odd-dim bounds)
+        ts0, cx0, cy0 = pts[0]
+        if ts0 not in cached_mm:
+            r0 = _grab_mm(ts0)
+            if r0 is not None:
+                cached_mm[ts0] = r0[1]
+        m0 = cached_mm.get(ts0)
+        if m0 is None:
+            continue
+        hx, hy = pw // 2, ph // 2
+        ref = m0[cy0 - hy:cy0 - hy + ph, cx0 - hx:cx0 - hx + pw].copy()
+        wpatches: list[np.ndarray] = [ref]
+        # Align secondary samples to primary ref via local matchTemplate so medians stay razor-sharp!
+        for ts, cx_h, cy_h in pts[1:]:
+            if ts not in cached_mm:
+                r = _grab_mm(ts)
+                if r is not None:
+                    cached_mm[ts] = r[1]
+            m = cached_mm.get(ts)
+            if m is None:
+                continue
+            rx0, ry0 = max(0, cx_h - hx - 4), max(0, cy_h - hy - 4)
+            rx1, ry1 = min(270, cx_h + (pw - hx) + 4), min(270, cy_h + (ph - hy) + 4)
+            if rx1 - rx0 < pw or ry1 - ry0 < ph:
+                continue
+            res = cv2.matchTemplate(m[ry0:ry1, rx0:rx1], ref, cv2.TM_CCOEFF_NORMED)
+            _, mx, _, mloc = cv2.minMaxLoc(res)
+            if float(mx) >= 0.45:
+                wpatches.append(m[ry0 + mloc[1]:ry0 + mloc[1] + ph, rx0 + mloc[0]:rx0 + mloc[0] + pw].copy())
+        anchors[wname] = np.median(np.stack(wpatches, axis=0), axis=0).astype(np.uint8)
+        print(f"  [anchor:{wname}] aligned={len(wpatches)}/{len(pts)}", flush=True)
+
+    # Symmetric Red Farsight & crisp Red Control templates (hue-shifted from clean Blue geometry)
+    if "ward_blue_farsight" in anchors and "ward_red_farsight" not in anchors:
+        anchors["ward_red_farsight"] = _hue_shift_blue_to_red(anchors["ward_blue_farsight"])
+        print("  [anchor:ward_red_farsight] built via hue-shift from ward_blue_farsight", flush=True)
+    if "ward_blue_control" in anchors and "ward_red_control" not in anchors:
+        anchors["ward_red_control"] = _hue_shift_blue_to_red(anchors["ward_blue_control"])
+        print("  [anchor:ward_red_control] built via hue-shift from ward_blue_control", flush=True)
+
+    # Fallback symmetry for any missing plate templates
+    for pv in range(1, 6):
+        bk, rk = f"plate_blue_{pv}", f"plate_red_{pv}"
+        if bk in anchors and rk not in anchors:
+            anchors[rk] = _hue_shift_blue_to_red(anchors[bk])
+        elif rk in anchors and bk not in anchors:
+            anchors[bk] = _hue_shift_red_to_blue(anchors[rk])
+
+    npz_path = out_dir / "minimap_anchors.npz"
+    np.savez_compressed(str(npz_path), **anchors)
+    print(f"  Saved {len(anchors)} minimap anchors -> {npz_path}", flush=True)
+
+    # 6. Render visual calibration QA sheet
+    keys_vis = [k for k in sorted(anchors.keys()) if k != "fog_dark_v" and not k.startswith("plate_protos_")]
+    cols = 6
+    cell_w, cell_h = 120, 128
+    nrows = max(1, (len(keys_vis) + cols - 1) // cols)
+    sheet = np.full((nrows * cell_h + 290, cols * cell_w, 3), (20, 24, 32), dtype=np.uint8)
+    for i, k in enumerate(keys_vis):
+        rr, cc = divmod(i, cols)
+        tpl = anchors[k]
+        big = cv2.resize(tpl, (84, 84), interpolation=cv2.INTER_NEAREST)
+        ox, oy = cc * cell_w + 18, rr * cell_h + 28
+        sheet[oy:oy + 84, ox:ox + 84] = big
+        cv2.rectangle(sheet, (ox - 1, oy - 1), (ox + 85, oy + 85), (70, 90, 120), 1)
+        cv2.putText(sheet, k.replace("ward_", "w_").replace("plate_", "pl_").replace("tower_", "tw_"), (cc * cell_w + 6, rr * cell_h + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 235, 255), 1, cv2.LINE_AA)
+    # Place fog_dark preview at bottom
+    y_bot = nrows * cell_h + 10
+    sheet[y_bot:y_bot + 270, 10:280] = fog_dark_bgr
+    cv2.putText(sheet, "minimap_fog_dark (12th pct)", (295, y_bot + 40), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 220, 100), 1, cv2.LINE_AA)
+    cv2.imwrite(str(out_dir / "minimap_calibration_sheet.png"), sheet)
+    print(f"  Saved minimap_calibration_sheet.png -> {out_dir / 'minimap_calibration_sheet.png'}", flush=True)
+    return anchors
+
+
 def save_banks_and_sheet(
     all_banks: dict[str, dict[str, list[tuple[np.ndarray, float, float]]]],
     out_dir: Path,
@@ -1132,11 +1486,18 @@ def main() -> None:
     parser.add_argument("--baron-only", action="store_true", help="Only build top Baron Powerplay icon anchor across all games")
     parser.add_argument("--objectives-only", action="store_true", help="Only build top-left objective & Elder buff icon anchors across Games 1-4")
     parser.add_argument("--focus-only", action="store_true", help="Only build bottom-left focus stat-icon anchor and 5 focus_* glyph banks across all games")
+    parser.add_argument("--only-minimap", action="store_true", help="Only build minimap fog-dark baseline, ward/tower/plate/inhibitor anchors & QA sheet")
     args = parser.parse_args()
 
     video = args.video.resolve()
     seg_path = args.segments or video.with_suffix(".segments.json")
     seg_data = json.loads(seg_path.read_text(encoding="utf-8"))
+
+    if args.only_minimap:
+        PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+        build_minimap_anchors(video, seg_data, PROFILES_DIR)
+        print("Minimap-only calibration complete!")
+        return
 
     if args.baron_only:
         PROFILES_DIR.mkdir(parents=True, exist_ok=True)
